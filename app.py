@@ -822,14 +822,26 @@ with tab_collect:
                          f"{lost} tickers cached but not in etf_prices_ib.parquet "
                          "(matrix is compiled periodically; new cache entries "
                          "may not be in the current matrix)"))
-            if n_matrix is not None and n_final < n_matrix:
-                lost = n_matrix - n_final
+            n_stale = len(getattr(load, "excluded_stale", {}) or {})
+            n_after_quality = n_final + n_stale
+            if n_matrix is not None and n_after_quality < n_matrix:
+                lost = n_matrix - n_after_quality
                 funnel_rows.append(
                     (f"4. Passed quality filter",
-                     n_final, f"-{lost}",
+                     n_after_quality, f"-{lost}",
                      f"{lost} tickers dropped: <{policy.factor_lookbacks.momentum} days "
                      f"of history OR >10% missing bars in 5-year window "
                      f"(e.g. thin-trading, launched recently, holiday gaps)"))
+            if n_stale:
+                funnel_rows.append(
+                    ("4b. Passed staleness screen",
+                     n_final, f"-{n_stale}",
+                     f"{n_stale} funds have enough history but stopped printing "
+                     f"(no bar in the last 7 days) — forward-filling them would "
+                     f"read as near-zero volatility and promote them on the "
+                     f"low-vol factor. Dropped: "
+                     f"{', '.join(sorted(load.excluded_stale)[:10])}"
+                     f"{' …' if n_stale > 10 else ''}"))
             funnel_rows.append(
                 (f"5. **Ready for scoring** (this tab's output)",
                  n_final, "",
@@ -899,17 +911,20 @@ with tab_optimize:
                 "Optimiser",
                 ["rankbased", "mvo", "minvar", "simple"],
                 help=(
-                    "rankbased = exponential rank weights (default in the scripts). "
-                    "mvo = Robust Mean-Variance (matches the tech doc). "
-                    "minvar = Min-variance. simple = equal-weight top N."
+                    "rankbased = exponential rank weights. This is the live "
+                    "strategy and what the tech document tests. "
+                    "mvo = Robust Mean-Variance. minvar = Min-variance. "
+                    "simple = equal-weight top N. The last three are "
+                    "available but unvalidated."
                 ),
             )
         with c2:
             st.caption(
-                "The tech document's canonical strategy uses `mvo`. The scripts "
-                "default to `rankbased`. This selector is intentional — the "
-                "diagnostic in `docs/RESEARCH_BACKLOG.md` #1 will resolve which "
-                "the applet should default to."
+                "`rankbased` is the canonical strategy — exponential rank "
+                "weights, documented and walk-forward tested in "
+                "`docs/TECHNICAL_INVESTMENT_DOCUMENT.pdf`. The other three "
+                "are exploratory: no backtest in this repo supports them. "
+                "Changing this changes the strategy."
             )
 
         if st.button("Score + optimise", type="primary"):

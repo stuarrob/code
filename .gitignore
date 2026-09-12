@@ -104,3 +104,24 @@ Thumbs.db
 *.bak
 *.swp
 *~
+
+# Generated figures — rebuilt from docs/research/figures_src/, never committed
+docs/img/*.png
+
+# Research intermediates
+docs/research/**/*.csv
+docs/research/**/*.npy
+docs/research/**/*.parquet
+
+# Research exhaust. The documents are the record; these are intermediates.
+# Scripts that build a figure or back a quoted number are tracked; their
+# output is not.
+docs/research/*.csv
+docs/research/*.txt
+docs/research/*_multi_regime_grid.csv
+docs/research/2026-07_*
+docs/research/2026-09-*
+
+# Research scripts and intermediates never enter the repo. They live in the
+# session scratchpad. The repo holds working, tested code and the documents.
+docs/research/

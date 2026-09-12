@@ -16,6 +16,13 @@ except ModuleNotFoundError:
 
 logger = get_logger(__name__)
 
+# A column needs at least this share of the lookback in valid returns to be
+# scored; below it the factor returns NaN for that column explicitly.
+MIN_OBS_FRACTION: float = 0.80
+# A factor that scores fewer than this share of the universe is broken, not
+# weak — validate_output raises rather than let NaN flow into the integrator.
+MAX_NAN_FRACTION: float = 0.50
+
 
 class BaseFactor(ABC):
     """
@@ -72,6 +79,60 @@ class BaseFactor(ABC):
         if prices.isnull().any().any():
             null_cols = prices.columns[prices.isnull().any()].tolist()
             logger.warning(f"{self.name}: Found NaN values in {len(null_cols)} ETFs")
+
+    def window_returns(self, price_window: pd.DataFrame) -> pd.DataFrame:
+        """Daily simple returns over the window, handled per column.
+
+        Never drops rows. On a wide panel with staggered inceptions and
+        delistings some column is NaN on every row, so a row-wise
+        ``dropna()`` empties the window and every factor scores NaN — which
+        the integrator then ranks as a constant. That is how quality and
+        volatility were silently absent from the live strategy until
+        2026-09-12. Columns with fewer than ``MIN_OBS_FRACTION`` of the
+        lookback in valid returns are set to all-NaN so they score NaN
+        explicitly rather than from a handful of observations.
+
+        Args:
+            price_window: prices, dates x tickers, already sliced to the
+                lookback (``prices.iloc[-lookback:]``).
+
+        Returns:
+            DataFrame of returns with the first (all-NaN) row removed and
+            under-observed columns masked to NaN.
+        """
+        returns = price_window.pct_change().iloc[1:]
+        min_obs = int(MIN_OBS_FRACTION * self.lookback_period)
+        under = returns.notna().sum() < min_obs
+        if under.any():
+            returns = returns.copy()
+            returns.loc[:, under[under].index] = np.nan
+        return returns
+
+    def validate_output(self, scores: pd.Series) -> pd.Series:
+        """Fail loudly if the factor scored too little of the universe.
+
+        A factor that returns NaN for most tickers is not a weak signal, it is
+        a broken one, and downstream code replaces NaN with a constant rank
+        without complaint. Raise instead.
+
+        Args:
+            scores: the factor's output, index = tickers.
+
+        Returns:
+            ``scores`` unchanged, for call-site convenience.
+
+        Raises:
+            ValueError: if more than ``MAX_NAN_FRACTION`` of scores are NaN.
+        """
+        if len(scores) == 0:
+            raise ValueError(f"{self.name}: factor returned no scores")
+        nan_frac = float(scores.isna().mean())
+        if nan_frac > MAX_NAN_FRACTION:
+            raise ValueError(
+                f"{self.name}: {nan_frac:.0%} of scores are NaN "
+                f"(limit {MAX_NAN_FRACTION:.0%}) — factor is broken, refusing to continue"
+            )
+        return scores
 
     def normalize(self, scores: pd.Series, method: str = 'zscore') -> pd.Series:
         """

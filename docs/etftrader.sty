@@ -1,0 +1,170 @@
+% etftrader.sty — shared house style for ETFTrader documents.
+%
+% Design brief: modern, understated, sleek. Generous whitespace, a restrained
+% palette, no heavy rules, no colour-blocked tables. The page should look calm.
+%
+% Usage:  \usepackage{etftrader}
+% Fonts degrade gracefully: XCharter + Fira Sans if installed, else Latin Modern.
+
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{etftrader}[2026/09/11 ETFTrader house style]
+
+% ---------------------------------------------------------------- packages
+\RequirePackage[T1]{fontenc}
+\RequirePackage[utf8]{inputenc}
+\RequirePackage{microtype}
+\RequirePackage{xcolor}
+\RequirePackage{graphicx}
+\RequirePackage{float}   % provides [H] — pin a float exactly where it is written
+\RequirePackage{booktabs}
+\RequirePackage{array}
+\RequirePackage{colortbl}
+\RequirePackage{tabularx}
+\RequirePackage{caption}
+\RequirePackage{titlesec}
+\RequirePackage{fancyhdr}
+\RequirePackage{enumitem}
+\RequirePackage{tcolorbox}
+\RequirePackage{amsmath}
+\RequirePackage{amssymb}   % \mathbb, used for indicator functions in strategy specs
+\RequirePackage[hidelinks]{hyperref}
+
+\tcbuselibrary{skins,breakable}
+
+% ------------------------------------------------------------------ palette
+% Understated, slightly warm. One primary, one contrast, the rest neutral.
+\definecolor{etfink}     {HTML}{14181D}  % near-black body text
+\definecolor{etfpaper}   {HTML}{FBFAF7}  % warm off-white
+\definecolor{etfrule}    {HTML}{E3E0D9}  % hairline rules, grid
+\definecolor{etfprimary} {HTML}{1F5F5B}  % deep teal — the strategy, headings
+\definecolor{etfcontrast}{HTML}{B8643C}  % clay — the benchmark / the null
+\definecolor{etfaccent}  {HTML}{C9A227}  % ochre — highlights, third series
+\definecolor{etfmuted}   {HTML}{8A8F98}  % grey — secondary text
+\definecolor{etfneg}     {HTML}{9E3B32}  % muted red — losses, failures
+\definecolor{etfpos}     {HTML}{3F7355}  % muted green — gains, passes
+
+\color{etfink}
+
+% -------------------------------------------------------------------- fonts
+\IfFileExists{XCharter.sty}{\RequirePackage{XCharter}}{\RequirePackage{lmodern}}
+\IfFileExists{FiraSans.sty}{%
+  \RequirePackage[sfdefault,scaled=0.94]{FiraSans}%
+  \renewcommand{\rmdefault}{XCharter-LF}%
+}{}
+% Body stays serif; headings pick up the sans below.
+
+% ------------------------------------------------------------------ spacing
+\RequirePackage[
+  a4paper,
+  top=26mm, bottom=26mm, left=28mm, right=28mm,
+  headsep=10mm, footskip=14mm
+]{geometry}
+
+\setlength{\parskip}{0.62em}
+\setlength{\parindent}{0pt}
+\linespread{1.06}
+
+% ----------------------------------------------------------------- headings
+\titleformat{\section}
+  {\sffamily\bfseries\large\color{etfprimary}}
+  {\thesection}{0.7em}{}
+\titleformat{\subsection}
+  {\sffamily\bfseries\normalsize\color{etfink}}
+  {\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}
+  {\sffamily\bfseries\small\color{etfmuted}}
+  {}{0pt}{}
+
+\titlespacing*{\section}   {0pt}{1.8em}{0.6em}
+\titlespacing*{\subsection}{0pt}{1.3em}{0.4em}
+
+% ------------------------------------------------------------------ captions
+\captionsetup{
+  font={small},
+  labelfont={sf,bf,color=etfprimary},
+  textfont={color=etfink},
+  labelsep=period,
+  skip=8pt,
+  justification=raggedright,
+  singlelinecheck=false
+}
+
+% -------------------------------------------------------------------- tables
+% Hairline rules only. No vertical rules, ever.
+% NB: do not use \arrayrulecolor here — colortbl's version clashes with
+% booktabs' \midrule (\noalign error). Lighten the rules by width instead.
+\setlength{\aboverulesep}{0.4ex}
+\setlength{\belowrulesep}{0.6ex}
+\setlength{\heavyrulewidth}{0.9pt}
+\setlength{\lightrulewidth}{0.4pt}
+\renewcommand{\arraystretch}{1.22}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+% Table headers in small caps sans, muted.
+\newcommand{\thd}[1]{{\sffamily\bfseries\small\color{etfprimary}#1}}
+
+% -------------------------------------------------------------------- header
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\fancyhead[L]{\sffamily\scriptsize\color{etfmuted}\etfdoctitle}
+\fancyhead[R]{\sffamily\scriptsize\color{etfmuted}\etfdocdate}
+\fancyfoot[C]{\sffamily\scriptsize\color{etfmuted}\thepage}
+\newcommand{\etfdoctitle}{}
+\newcommand{\etfdocdate}{}
+\newcommand{\setdocmeta}[2]{\renewcommand{\etfdoctitle}{#1}\renewcommand{\etfdocdate}{#2}}
+
+% ------------------------------------------------------------------- blocks
+% Executive summary / callout box: a tinted panel with a coloured left edge.
+\newtcolorbox{summarybox}[1][Executive summary]{
+  breakable,
+  enhanced,
+  colback=etfprimary!4,
+  colframe=etfprimary,
+  boxrule=0pt,
+  leftrule=2.2pt,
+  arc=0pt, outer arc=0pt,
+  left=12pt, right=12pt, top=10pt, bottom=10pt,
+  title={\sffamily\bfseries\small\color{etfprimary}#1},
+  fonttitle=\sffamily\bfseries\small,
+  coltitle=etfprimary,
+  attach title to upper={\par\vspace{5pt}},
+  boxsep=0pt
+}
+
+% A finding / verdict callout — use sparingly, for the one thing that matters.
+\newtcolorbox{verdictbox}[1][Verdict]{
+  breakable, enhanced,
+  colback=etfcontrast!5,
+  colframe=etfcontrast,
+  boxrule=0pt, leftrule=2.2pt,
+  arc=0pt, outer arc=0pt,
+  left=12pt, right=12pt, top=10pt, bottom=10pt,
+  title={\sffamily\bfseries\small\color{etfcontrast}#1},
+  coltitle=etfcontrast,
+  attach title to upper={\par\vspace{5pt}},
+  boxsep=0pt
+}
+
+% Inline semantic marks.
+\newcommand{\good}[1]{\textcolor{etfpos}{#1}}
+\newcommand{\bad}[1]{\textcolor{etfneg}{#1}}
+\newcommand{\meh}[1]{\textcolor{etfmuted}{#1}}
+\newcommand{\num}[1]{{\sffamily #1}}
+
+% Title block: left-aligned, no giant centred slab.
+\renewcommand{\maketitle}{%
+  \thispagestyle{empty}
+  \vspace*{6mm}
+  {\sffamily\bfseries\LARGE\color{etfprimary}\@title\par}
+  \vspace{3mm}
+  {\color{etfrule}\rule{\textwidth}{1.2pt}}
+  \vspace{3mm}
+  {\sffamily\small\color{etfmuted}\@author \hfill \@date\par}
+  \vspace{8mm}
+}
+
+\endinput

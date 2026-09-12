@@ -72,8 +72,8 @@ _PRICES: pd.DataFrame | None = None
 # Data loading
 # ────────────────────────────────────────────────────────────────
 
-def _load_prices() -> pd.DataFrame:
-    """Load the full FMP-backfilled price frame. Uses close only.
+def _load_prices(prices_parquet: Path | None = None) -> pd.DataFrame:
+    """Load the price frame. Uses close only.
 
     Applies the leveraged/inverse-ETF filter (from
     `src.data_collection.etf_filters.filter_leveraged_etfs`) — leveraged
@@ -82,8 +82,30 @@ def _load_prices() -> pd.DataFrame:
     top-N-by-score selection regardless of weight vector. Without this
     filter the strategy backtests as a leveraged basket producing
     ~-70% max drawdowns, which is not what the live policy runs.
+
+    Args:
+        prices_parquet: optional wide parquet (tickers as columns, dates as
+            index) to use INSTEAD of the per-ticker ``ib_historical`` cache.
+            Added 2026-09-12 so the suite can be re-run on the clean
+            dividend-adjusted panel; the cache is spliced at 2021-02-16
+            (raw before, adjusted after) and dividend-starved before that.
+            Default None preserves the original behaviour exactly.
     """
     from src.data_collection.etf_filters import filter_universe
+    from src.data_collection.series_hygiene import drop_unhealthy_series
+
+    if prices_parquet is not None:
+        wide = pd.read_parquet(prices_parquet)
+        wide.index = pd.to_datetime(wide.index)
+        kept = [t for t in filter_universe(list(wide.columns)) if t in wide.columns]
+        print(f"loading {len(kept)}/{wide.shape[1]} columns from {prices_parquet.name} "
+              f"(smart-beta screen applied)...")
+        prices = wide[kept].sort_index()
+        prices = prices.loc[:, prices.notna().sum() > 20]
+        prices, unhealthy = drop_unhealthy_series(prices)
+        if unhealthy:
+            print(f"  series hygiene dropped {len(unhealthy)}: {' '.join(sorted(unhealthy))}")
+        return prices
 
     cache_dir = Path.home() / "trade_data" / "ETFTrader" / "ib_historical"
     files = [p for p in cache_dir.glob("*.parquet") if p.stem != "manifest"]
@@ -107,16 +129,28 @@ def _load_prices() -> pd.DataFrame:
         if (i + 1) % 500 == 0:
             print(f"  {i+1}/{len(files)}")
     prices = pd.DataFrame(frames).sort_index()
+    prices, unhealthy = drop_unhealthy_series(prices)
+    if unhealthy:
+        print(f"  series hygiene dropped {len(unhealthy)}: {' '.join(sorted(unhealthy))}")
     return prices
 
 
-def _compute_rolling_scores(prices: pd.DataFrame, policy) -> Any:
-    """Wrap factor_weight_diagnostic's rolling-scores compute."""
+def _compute_rolling_scores(prices: pd.DataFrame, policy, cache_path: Path | None = None) -> Any:
+    """Wrap factor_weight_diagnostic's rolling-scores compute.
+
+    Args:
+        cache_path: where the rolling scores are cached. Defaults to the
+            shared ``rolling_factor_scores.parquet``; pass a separate path
+            when running on a different price source so the two caches
+            can coexist.
+    """
     from factor_weight_diagnostic import (
         compute_rolling_scores, DEFAULT_ROLLING_SCORES_PATH,
     )
     # Force recompute if source hash differs from cached.
-    scores = compute_rolling_scores(prices, policy, cache_path=DEFAULT_ROLLING_SCORES_PATH)
+    scores = compute_rolling_scores(
+        prices, policy, cache_path=cache_path or DEFAULT_ROLLING_SCORES_PATH,
+    )
     return scores
 
 
@@ -470,15 +504,23 @@ def main() -> int:
     ap.add_argument("--skip-t6", action="store_true")
     ap.add_argument("--only", nargs="*", default=None,
                     help="Run only these test labels: t1, t2, t3, t4, t5, t6")
+    ap.add_argument("--prices-parquet", type=Path, default=None,
+                    help="wide price parquet to use instead of the ib_historical cache")
+    ap.add_argument("--scores-cache", type=Path, default=None,
+                    help="rolling-scores cache path (default: the shared cache)")
+    ap.add_argument("--out-tag", default="2026-07",
+                    help="prefix for the grid CSV, e.g. 2026-09-clean (default keeps July's path)")
     args = ap.parse_args()
 
     only = set(args.only) if args.only else None
-    print(f"multi_regime_diagnostic — workers={args.workers}, only={only}")
+    print(f"multi_regime_diagnostic — workers={args.workers}, only={only}, "
+          f"prices={args.prices_parquet or 'ib_historical'}, tag={args.out_tag}")
+    grid_csv = RESEARCH_DIR / f"{args.out_tag}_multi_regime_grid.csv"
 
     t0 = time.perf_counter()
 
     # Load inputs.
-    prices = _load_prices()
+    prices = _load_prices(args.prices_parquet)
     print(f"prices: {prices.shape}, {prices.index.min().date()} -> {prices.index.max().date()}")
 
     spy_close = load_spy_cache()["close"]
@@ -489,7 +531,7 @@ def main() -> int:
 
     # Phase 1 — rolling scores (single-threaded, cached).
     print("\n[phase 1] rolling factor scores...")
-    scores = _compute_rolling_scores(prices, policy)
+    scores = _compute_rolling_scores(prices, policy, cache_path=args.scores_cache)
     print(f"  rebalance dates: {len(scores.rebalance_dates)}, universe: {len(scores.universe)}")
 
     # Build all configs first.
@@ -529,10 +571,10 @@ def main() -> int:
         ignore_index=True,
     )
     RESEARCH_DIR.mkdir(parents=True, exist_ok=True)
-    grid.to_csv(GRID_CSV, index=False)
+    grid.to_csv(grid_csv, index=False)
 
     elapsed = time.perf_counter() - t0
-    print(f"\nAll tests complete in {elapsed/60:.1f} min. Grid written to {GRID_CSV}")
+    print(f"\nAll tests complete in {elapsed/60:.1f} min. Grid written to {grid_csv}")
 
     # Phase 3 (Test 5) + Phase 4 (write-up) live in the sibling
     # multi_regime_report.py so this runner stays focused on compute.

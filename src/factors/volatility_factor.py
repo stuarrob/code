@@ -53,7 +53,7 @@ class VolatilityFactor(BaseFactor):
 
         # Get price window
         price_window = prices.iloc[-self.lookback_period:]
-        returns = price_window.pct_change().dropna()
+        returns = self.window_returns(price_window)
 
         # Calculate realized volatility (annualized)
         volatility = returns.std() * np.sqrt(252)
@@ -70,7 +70,7 @@ class VolatilityFactor(BaseFactor):
         # Normalize
         normalized = self.normalize(vol_scores, method='zscore')
 
-        return normalized
+        return self.validate_output(normalized)
 
     def calculate_with_beta(self,
                            prices: pd.DataFrame,

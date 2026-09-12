@@ -1,554 +1,824 @@
-\documentclass[11pt,a4paper]{article}
-\usepackage[utf8]{inputenc}
-\usepackage{amsmath,amssymb}
-\usepackage{graphicx}
-\usepackage{hyperref}
-\usepackage{booktabs}
-\usepackage{geometry}
-\usepackage{listings}
-\usepackage{xcolor}
-\usepackage{float}
-\usepackage{enumitem}
-\usepackage{colortbl}
+\documentclass[11pt]{article}
+\usepackage{etftrader}
+\setdocmeta{Multi-factor ETF strategy --- v10.1}{12 September 2026}
 
-\geometry{margin=1in}
-
-\title{\textbf{Multi-Factor ETF Strategy}\\
-\large Operating Document}
-
-\author{Stuart R. \\ Live account: U9544585}
-
-\date{2026-07-10}
-
-\hypersetup{
-    colorlinks=true,
-    linkcolor=blue,
-    urlcolor=cyan,
-}
+\title{A Conservative Equity Portfolio\\
+\normalsize\mdseries That Is Not Smart Beta --- And Why That Is Acceptable}
+\author{ETFTrader --- operating document}
+\date{Version 10.1 \quad|\quad 12 September 2026}
 
 \begin{document}
-
 \maketitle
 
-\begin{abstract}
-Long-only smart-beta ETF strategy operated against a live IB Gateway account. Selects 30 positions from a 599-ticker hand-curated universe (leveraged / inverse / commodity / currency / volatility excluded) by weighted geometric mean of four AQR-canonical factors: momentum 35\%, quality 30\%, low-volatility 20\%, value 15\%. Exponential rank weighting, 2\%--15\% position bounds, 10\% trailing stops, bimonthly rebalance with 5\% drift trigger. \textbf{Multi-regime validated over 15.5 years (2011--2026): CAGR +13.0\%, Sharpe +0.51, MaxDD $-$37\%; beats SPY same-period CAGR by $\sim$0.9\%/yr at comparable drawdown.} This document is the operator's reading surface; the code in \texttt{src/} is authoritative for behaviour, this document for intent.
-\end{abstract}
+%======================================================================
+\begin{summarybox}[Read this first: the live system is scoring on the wrong data]
+\textbf{The applet has been ranking funds on raw prices.} The live matrix is
+built from FMP \texttt{historical-price-eod/full}, which adjusts for neither
+dividends nor splits. Two consequences, both live as of 2026-09-12:
 
-\newpage
-\tableofcontents
-\newpage
+\smallskip
+\textbf{1. Unadjusted splits destroyed the growth complex.} On 2026-04-17 the
+panel records VGT at \bad{$-87\%$} in one session, VUG $-83\%$, MGK $-80\%$,
+HDV $-80\%$, IWF and VO $-75\%$. These are forward share splits that were never
+adjusted. VGT's true twelve-month return is $+22\%$; the panel reported
+$-85\%$, which placed the Vanguard technology fund in the \bad{0.6th
+percentile} of momentum, last of 577. The funds that would have balanced a
+value-heavy book were removed by arithmetic.
 
-%% ============================================================
-\section{Executive Summary}
-\label{sec:exec}
-%% ============================================================
+\smallskip
+\textbf{2. No dividend adjustment.} Momentum therefore measures price return
+where every backtest measured total return, understating each fund by roughly
+its yield: IDV by $5.1$pp, AMLP $4.8$pp, DIV $4.5$pp, SCHD $2.0$pp.
 
-\subsection{What This Is}
+\smallskip
+\textbf{What this does and does not invalidate.} The backtests in this document
+ran on a dividend- and split-adjusted panel and are internally sound; spot
+checks confirm VGT at $+36\%$ there against $-85\%$ live. What is broken is the
+\emph{link} between them: the validated configuration and the running
+configuration are not on the same data, so \bad{no live holding decision taken
+on this matrix can be relied upon}, and the current thirty-name book is not
+what the specification in \S2 selects. Every number describing the live
+universe or its holdings is being reworked. The historical results stand until
+re-run on the rebuilt panel, at which point they are expected to move.
 
-A systematic, deterministic, long-only ETF portfolio. No LLM sets sizes or places orders. No factor timing. No sentiment trading. Every numeric parameter traces to either academic literature or a repo-recorded backtest.
+\smallskip
+\textbf{Action: rebuild the panel from the adjusted endpoint, then re-run
+everything.} In progress. Until it lands, treat \S3--\S7 as a description of a
+system whose live inputs are known to be defective.
+\end{summarybox}
 
-Operated weekly: cache refresh Saturday evening, review Sunday, apply mid-week when the model proposes a rebalance and the operator approves.
+\begin{summarybox}[What the portfolio is, and what it is not --- on clean backtest data]
+\textbf{It is a deliberately low-risk global equity book}: market beta
+$\approx 0.5$, volatility 12\% against the index's 17\%, and a worst fall of
+$-25\%$ against $-34\%$. Measured against MSCI ACWI --- the correct hurdle for a
+portfolio that is a quarter non-US and holds bonds through its
+low-volatility sleeve --- it earns \good{$+2.9\%$ per year} with a Sharpe of
+0.70 against 0.59.
 
-\subsection{Performance --- headline KPIs}
+\textbf{It is not smart beta.} Of the four factors, only momentum shows a
+monotonic premium. Quality is worth \bad{$+0.4\%$/yr} between its best and worst
+thirty holdings; value is \bad{$-3.7\%$/yr}; low volatility is an
+asset-allocation dial, not a return source. No alpha estimate reaches
+significance, and a walk-forward test shows that choosing weights on backtested
+Sharpe \bad{does not generalise} ($r = -0.08$ between in-sample and realised
+out-of-sample Sharpe across ten folds).
+
+\textbf{And the scoring does not beat chance.} Against 200 draws of thirty names
+picked at random from the same 613-fund list, the live selection lands at the
+\bad{21st percentile} and gives up $0.54$pp/yr; holding all 613 equal-weight
+beats it by $1.5$pp/yr (\S3.4). Its whole contribution is lower volatility and a
+shallower drawdown. That is worth having, but it is an argument for a
+low-volatility rule, not for a factor model.
+
+\textbf{The recommendation is to keep it as a conservative sleeve} --- and to
+stop calling it a factor strategy until the factor work in \S9 is done.
+\end{summarybox}
 
 \begin{table}[H]
 \centering
-\renewcommand{\arraystretch}{1.4}
-\setlength{\arrayrulewidth}{1pt}
-\begin{tabular}{|l|r|r|r|}
-\hline
-\rowcolor{black!10}
-\textbf{Metric} & \textbf{Full 15.5y} & \textbf{Trailing 5y} & \textbf{Trailing 3y} \\
-\hline
-CAGR & \textbf{+13.04\%} & +12.44\% & +19.31\% \\
-Time-average log-CAGR & +12.28\% & --- & --- \\
-Sharpe ratio & +0.51 & +0.52 & +0.97 \\
-Sortino ratio & +0.62 & +0.69 & +1.30 \\
-Max drawdown & \textbf{--36.9\%} & --19.1\% & --13.4\% \\
-Annualised volatility & 20.3\% & --- & --- \\
-Avg turnover per rebalance & $\sim$50\% & --- & --- \\
-\hline
-\rowcolor{black!5}
-\textbf{Alpha vs SPY (CAGR)} & \textbf{+0.89\%} & --- & --- \\
-\rowcolor{black!5}
-SPY same-period reference & +12.15\% CAGR / --34.1\% MaxDD & --- & --- \\
-\hline
-\end{tabular}
-\end{table}
-
-Backtest window 2011-01-28 to 2026-04-30 (3\,904 trading days), 599-ticker curated universe, 30-position basket, exponential rank weights, 5 bps turnover cost. Full methodology and per-window detail in \S\ref{sec:testing} and \texttt{docs/research/2026-07\_multi\_regime\_results.md}. Multi-regime coverage includes EU crisis 2011, taper tantrum 2013, China 2015--16, 2018 Q4, COVID 2020, and 2022 rate cycle.
-
-\subsection{Validation --- one line each}
-
-\begin{itemize}[noitemsep]
-    \item \textbf{Factor weights 35/30/20/15:} empirically validated. Best grid variant beats prior by +0.024 Sharpe --- well inside the pre-registered $\geq 0.10$ change threshold. Prior sits inside a broad plateau of near-tied configurations. \emph{Retained.}
-    \item \textbf{Real value factor:} rewired 2026-07-10 to real per-fund yield + expense ratio from FMP Premium. No longer a fee proxy. Rankings verified (SCHD $>$ HDV $>$ VYM $>$ VTV $>$ $\ldots$ $>$ VUG $>$ VGT $>$ ARKK).
-    \item \textbf{Universe:} 599-ticker hand-curated smart-beta list. Leveraged / inverse / commodity / currency / volatility all excluded, applied identically in the live pipeline and the diagnostic.
-    \item \textbf{Regime overlay (SPY 200d + VIX):} tested, not auto-enabled. Improves early-crisis drawdowns (2011, 2015) but underperforms baseline on the trailing 5-year window. Available as manual defensive toggle.
-    \item \textbf{Correlation clustering:} tested, rejected. Every configuration made both CAGR and drawdown worse.
-\end{itemize}
-
-\subsection{Live Snapshot (2026-07-09)}
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{lr}
+\begin{tabular}{L{4.3cm} R{1.5cm} R{1.3cm} R{1.4cm} R{1.5cm} R{1.9cm}}
 \toprule
-Net Liquidation Value & \$390{,}940 \\
-Cash                  & \$84{,}552 \\
-Positions             & 28 \\
-Live earnings (owner's estimate) & $\sim$13--14\% \\
+\thd{2011--2026} & \thd{Return} & \thd{Vol} & \thd{Sharpe} & \thd{Worst fall} & \thd{$\alpha$ vs ACWI} \\
+\midrule
+This portfolio          & 9.51\%          & \good{12.0\%} & \good{0.70} & \good{-24.9\%} & $+2.88\%$ $(t\,1.57)$ \\
+\quad + intraday stop   & \bad{7.35\%}    & 10.3\%        & 0.60        & -19.9\%        & $+2.22\%$ $(t\,1.11)$ \\
+MSCI ACWI               & 10.48\%         & 17.0\%        & 0.59        & -33.5\%        & --- \\
+S\&P 500                & \good{14.23\%}  & 17.1\%        & 0.78        & -33.7\%        & $+3.62\%$ $(t\,3.67)$ \\
 \bottomrule
 \end{tabular}
+\caption{631-fund curated universe, dividend-adjusted total-return prices, 5 bps
+per rebalance. Risk-free is BIL total return (1.27\%/yr realised), applied
+identically to every row. Newey-West HAC standard errors on all $t$-statistics.}
 \end{table}
 
-Position count of 28 sits below the target of 30 (raised from 20 on 2026-07-10). The next rebalance will add positions and redeploy the freed \$40k from the reduced cash reserve.
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.80\textwidth]{img/risk_return_map_v9.png}
+\caption{The portfolio occupies the low-risk quadrant. The intraday trailing
+stop moves it down and to the left --- less risk, but less return than the
+risk reduction warrants.}
+\end{figure}
 
-\subsection{Positioning}
+\clearpage
 
-The strategy targets a modest, defensible CAGR premium over SPY at comparable drawdown --- not a home run over the market. A year in which the strategy returns 12\% while SPY returns 15\% is a good year for the strategy \emph{if} its downside is contained. The empirical validation above is what supports live deployment; the design principles in \S\ref{sec:weights} are what keep it disciplined.
+%======================================================================
+\section{Why drawdown is the binding constraint}
 
-%% ============================================================
-\section{Strategy Mechanics}
-\label{sec:mechanics}
-%% ============================================================
+The portfolio's defence is not its return but its shape, and the case for that
+is arithmetic rather than a matter of taste.
 
-\subsection{Universe Selection}
+\subsection{Recovery is asymmetric}
 
-The strategy runs on a hand-curated smart-beta universe declared in \texttt{src/data\_collection/comprehensive\_etf\_list.py} and enforced by \texttt{src.data\_collection.etf\_filters.filter\_universe(use\_curated=True)} in both the live pipeline and the multi-regime backtest diagnostic. Constructed once, revisited annually.
-
-\begin{enumerate}[noitemsep]
-    \item Hand-picked categories: US broad / mid / small, growth / value tilts, sector, dividend, international developed / emerging, bonds broad / credit, REIT, factor-multi.
-    \item Excluded categories: commodities, currency single-country, volatility products, thematic-single-narrative (cannabis, cannabis-only clean energy, etc.).
-    \item Excluded structure: leveraged / inverse / short (2x, 3x, ProShares Ultra, Direxion Daily) removed by enumerated list plus name-pattern matching.
-    \item History requirement: $\geq$252 trading days of price data before scoring at each rebalance date.
-    \item Result: \textbf{599 curated tickers} eligible for scoring at the 2026-07 snapshot. The screen is applied identically in the diagnostic and live pipeline so that backtest results simulate live behaviour.
-\end{enumerate}
-
-\subsection{Factor Framework --- What the Four Factors Are and Why}
-
-The four factors below are the AQR-canonical smart-beta four: momentum, quality, low-volatility, value. They were chosen because they are the four with the largest and most robust empirical premia over the widest range of markets and time periods studied in the academic literature. AQR chose these because after decades of empirical work they are the return sources that survive out-of-sample testing, transaction costs, and factor-crowding. The strategy does not attempt to identify novel factors.
-
-\subsubsection{Momentum (target 35\% weight)}
-
+A loss of fraction $D$ requires a subsequent gain $G$ to return to the prior
+level:
 \begin{equation}
-\text{Momentum}_i = \frac{P_{i,t-21} - P_{i,t-252}}{P_{i,t-252}}
+(1 - D)(1 + G) = 1 \qquad\Longrightarrow\qquad G = \frac{D}{1 - D}
 \end{equation}
+This is convex in $D$: a $20\%$ fall needs $25\%$, a $35\%$ fall needs $54\%$,
+and a $50\%$ fall needs $100\%$. At a compound rate $g$ the time to recover is
+\begin{equation}
+T = \frac{\ln\!\big(1/(1-D)\big)}{\ln(1 + g)}
+\end{equation}
+so the $-56.8\%$ drawdown the S\&P 500 delivered in 2007--09 cost roughly
+$8.8$ years of compounding at $10\%$/yr --- and in fact took until March 2013 to
+recover in price terms.
 
-12-month return, with the most recent 21 days omitted. Winsorised at the 1st and 99th percentile.
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{img/recovery_arithmetic.png}
+\caption{The gain required to recover grows faster than the loss, and the years
+of compounding consumed grow with it. This is the whole argument for accepting
+lower returns in exchange for shallower falls.}
+\end{figure}
 
-\textbf{Why:} Assets that have outperformed over the prior year tend to continue outperforming over the next year. The 1-month skip avoids the short-term reversal effect that would contaminate the trend signal. Established by Jegadeesh \& Titman (1993); the skip refinement from Novy-Marx (2012).
+\subsection{Volatility drag: what actually compounds}
 
-\textbf{Why AQR uses it:} The most-studied, most-robust factor after value, and the largest-premium factor in the last decade. Works across equity, futures, and FX. Fails during trend reversals (2022 tech drawdown, 2000 dot-com peak).
+For a portfolio with arithmetic mean return $\mu$ and volatility $\sigma$, the
+compound (geometric) growth rate is approximately
+\begin{equation}
+g \;\approx\; \mu - \frac{\sigma^2}{2}
+\end{equation}
+exactly for log-normal returns, and to second order otherwise. The penalty
+$\sigma^2/2$ is the volatility drag, and it is not a presentational
+nicety --- it is the difference between the average return and the return the
+investor actually accumulates on a single path.
 
-\subsubsection{Quality (target 30\% weight)}
+At this portfolio's $12.0\%$ volatility the drag is $0.72$ percentage points a
+year. At the index's $17.1\%$ it is $1.46$ points. \textbf{Reducing volatility
+from 17\% to 12\% is worth about $0.74$ points of compound return for free},
+before any question of skill. That is why a portfolio can rationally accept a
+lower arithmetic return: what it gives up in $\mu$ it partly recovers in
+$-\sigma^2/2$.
 
-Composite of three z-score-normalised components on 252-day windows:
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{img/volatility_drag.png}
+\caption{Each curve is a fixed arithmetic mean; the decline along it is pure
+volatility drag. The portfolio sits on a lower, flatter part of the surface than
+either index.}
+\end{figure}
+
+This also formalises why the operator's contribution schedule matters. With
+capital arriving continuously, the relevant quantity is the money-weighted
+internal rate of return $\rho$ solving
+\begin{equation}
+\sum_{i} C_i\,(1+\rho)^{-t_i} \;=\; V_T\,(1+\rho)^{-T}
+\end{equation}
+for contributions $C_i$ at times $t_i$ and terminal value $V_T$. Measured on the
+actual schedule (USD 7{,}000 monthly plus SAR 400{,}000 each March, about
+USD 190{,}510/yr), the portfolio's money-weighted return \emph{exceeds} its
+time-weighted CAGR --- $10.10\%$ against $9.39\%$ over the full window, and
+$17.16\%$ against $11.44\%$ over five years --- because contributions are large
+relative to the balance and weighted toward later, stronger years.
+
+%======================================================================
+\section{The strategy, stated precisely}
+
+Each fund $i$ is scored cross-sectionally at every monthly rebalance date $d$
+using only prices dated $\le d$.
 
 \begin{align}
-\text{Sharpe Ratio} &= \frac{\mu_r - r_f}{\sigma_r} \sqrt{252} \quad (40\% \text{ weight}) \\
-\text{Drawdown Resilience} &= -1 \times \text{MaxDD} \quad (30\% \text{ weight}) \\
-\text{Return Stability} &= -1 \times \sigma_r \sqrt{252} \quad (30\% \text{ weight})
+M_i &= \frac{P_{i,d-21} - P_{i,d-252}}{P_{i,d-252}}
+   && \text{momentum, 12m less 1m} \\
+Q_i &= 0.4\,z\!\left(\tfrac{\bar r_i - r_f}{\sigma_i}\sqrt{252}\right)
+     + 0.3\,z\!\left(-\mathrm{MDD}_i\right) + 0.3\,z\!\left(-\sigma_i\sqrt{252}\right)
+   && \text{quality, 252d} \\
+L_i &= \left(\sigma_{60,i}\sqrt{252}\right)^{-1}
+   && \text{low volatility} \\
+Y_{i,d} &= \frac{\sum_{t \in (d-365,\,d]} D_{i,t}}{P_{i,d}}
+   && \text{value, trailing yield}
 \end{align}
 
-\textbf{Why:} Assets that produce stable, high risk-adjusted returns tend to continue doing so. Established by Asness, Frazzini \& Pedersen (2019).
-
-\textbf{Why AQR uses it:} Quality captures the defensive-equity premium. Correlated with low-volatility but not identical --- quality picks up profitability and stability of \emph{returns}, low-vol picks up stability of \emph{prices}. Both belong in the portfolio because they hedge different aspects of stress.
-
-\subsubsection{Low-Volatility (target 20\% weight)}
-
+Each is converted to a percentile rank $u_{i,f} \in (0,1]$ and combined by
+weighted geometric mean,
 \begin{equation}
-\text{Volatility}_i = \frac{1}{\sigma_{60d,i} \times \sqrt{252}}
+S_i = \prod_{f} u_{i,f}^{\,w_f}, \qquad \sum_f w_f = 1,
 \end{equation}
+which penalises weakness on any single factor: a fund in the 90th percentile on
+three factors and the 20th on a fourth scores below one in the 70th on all four.
+An arithmetic mean would let one strong factor mask three weak ones.
 
-Inverse of annualised realised volatility over 60 trading days. Higher score for lower-volatility ETFs.
+The top $N = 30$ by $S_i$ are held with exponential rank weights
+$w_i \propto e^{-\mathrm{rank}_i / 30}$, renormalised to sum to one. With
+$N = 30$ fixed, that formula pins the weight range analytically:
+\[
+w_{\max} = \frac{e^{-1/30}}{\sum_{k=1}^{30} e^{-k/30}} = 5.19\%,
+\qquad
+w_{\min} = \frac{e^{-1}}{\sum_{k=1}^{30} e^{-k/30}} = 1.97\%.
+\]
+The same two numbers come out at every rebalance, whatever the scores are ---
+only the \emph{names} change. The policy file also carries $[2\%, 15\%]$
+weight bounds, but the rank optimiser never receives them
+(\bad{verified 2026-09-12}): the $15\%$ cap could not bind in any case, and
+the $2\%$ floor is missed by $3$ bp on the thirtieth name. Harmless, but it is
+a decorative parameter rather than a live constraint.
 
-\textbf{Why:} The low-volatility anomaly --- lower-volatility assets have historically produced higher risk-adjusted returns than higher-volatility assets, contradicting the CAPM. Baker, Bradley \& Wurgler (2011).
+\begin{table}[H]
+\centering
+\begin{tabular}{L{4.0cm} R{2.1cm} L{6.7cm}}
+\toprule
+\thd{Parameter} & \thd{Value} & \thd{Basis} \\
+\midrule
+Factor weights        & 35/30/20/15 & Momentum / quality / low-vol / value. Retained --- see \S6. \\
+Positions $N$         & 30          & Fixed target; without one, bimodal scores gave 1--2 name portfolios. \\
+Weighting             & $e^{-\mathrm{rank}/30}$ & Conviction with gentle decay. \\
+Bounds                & 2\%--15\%   & \bad{In policy, not applied.} Rank optimiser ignores them; realised range is $1.97\%$--$5.19\%$. \\
+Lookbacks             & 252 / 21 / 60 / 365 d & Momentum / skip / volatility / yield. Jegadeesh--Titman; Novy-Marx. \\
+Rebalance             & bimonthly, 5\% drift & Deliberately wide; tighter trades on noise. \\
+Turnover (measured)   & 42\%         & Per rebalance; 55--58\% of names change. \\
+Trailing stop         & 10\% GTC, intraday & \bad{Not supported by evidence} --- see \S7. \\
+Entry stop            & 12\%        & \bad{Displayed but never placed.} Does not exist. \\
+Cost assumed          & 5 bps/side  & Retail-plausible at IB. \\
+Universe              & 577 funds   & Live count on 2026-09-11 data: curated list, then leveraged / category / staleness / hygiene screens. The backtest panel is 631. \\
+Optimiser             & RankBased   & MVO available: $\max_w \mu^\top w - \tfrac{\lambda}{2} w^\top\Sigma w - \gamma\lVert w\rVert_2^2 - \tau\lVert w - w_0\rVert_1$, with $\lambda\!=\!1.5$, $\gamma\!=\!0.7$, $\tau\!=\!0.2$. Not live. \\
+\bottomrule
+\end{tabular}
+\caption{Live parameters. Two entries are marked as defects rather than choices.}
+\end{table}
 
-\textbf{Why AQR uses it:} Two reasons. First, the low-vol premium is real and persistent. Second, low-vol allocations reduce portfolio-level whipsaw, which matters more than arithmetic-mean metrics suggest in a compounding portfolio (see \S\ref{sec:weights}).
+%======================================================================
+\section{The universe: a hand-written list, and what it costs}
 
-\subsubsection{Value (target 15\% weight)}
+The selection rule deserves the same scrutiny as a factor, because it decides
+what can be held at all. It has never been documented here, and the operator
+found it himself on 2026-09-12. That omission is the reason for the standing
+requirement that this document record the universe, its provenance and its cost.
 
+\subsection{What it is, and why}
+
+Eligibility is a \emph{whitelist}: a hand-curated list of about 734 tickers in
+\texttt{comprehensive\_etf\_list.py}, last edited 2025-10-05, grouped into 76
+categories. Anything not on it cannot be held, whatever its merits.
+
+It is there for a defensive reason, not a principled one. On 2026-07-10 the
+enumerated blacklist of leveraged tickers was found to be incomplete twice in
+one day: LTL, UWM and QLD are ProShares 2x products that were not in the set,
+and once they reached the ranking they took the 100th percentile on
+\emph{every} factor, because a levered fund is always the best momentum and the
+best Sharpe. Backtests came out bit-identical across weight variants as a
+result. The fix was to stop blacklisting and start whitelisting. The commit
+message is explicit: ``curated-universe screen, not filter-and-hope on 4800''.
+
+That solved the contamination. It also froze the universe.
+
+\subsection{What it costs}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{8.2cm} R{2.0cm} R{2.0cm}}
+\toprule
+\thd{Screen} & \thd{Surviving} & \thd{Removed} \\
+\midrule
+Columns in the price matrix                       & 5{,}020 & --- \\
+Trim to trailing five years                       & 5{,}020 & 0 \\
+$\geq 252$ bars and $<10\%$ missing               & 2{,}214 & 2{,}806 \\
+No print in the last seven days                   & 2{,}182 & 32 \\
+\textbf{Restrict to the curated list}             & \textbf{578} & \bad{\textbf{1{,}604}} \\
+Price-series hygiene                              & 568 & 10 \\
+\bottomrule
+\end{tabular}
+\caption{One screen removes 1,604 clean, liquid, fully-priced funds --- more
+than every other screen combined. Live counts on 2026-09-11 data.}
+\end{table}
+
+Against a rules-based alternative --- assets over \$500m, expense ratio under
+75 bps, not levered --- the curated list is not a subset but a different set:
+925 funds qualify on rules, 578 on the list, and only 429 on both. The list
+therefore \emph{misses} 496 funds that pass a defensible screen, including
+SPYM (\$157bn at 2 bps), QQQM (\$100bn), VT (\$95bn), VXF (\$94bn), SPDW
+(3 bps), DFAC, VOOG, FNDX, FNDF, EFV, AVEM and EMXC. It simultaneously
+\emph{admits} 149 funds that fail those rules, of which AMLP --- charging
+\bad{1.01\%} --- is currently the tenth-largest holding at 3.8\%.
+
+\subsection{The case against widening, which is real}
+
+Widening is not obviously right, and the one test run so far says the opposite.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{4.6cm} R{1.8cm} R{1.8cm} R{1.8cm} R{1.8cm}}
+\toprule
+\thd{Weights} & \thd{Narrow Sharpe} & \thd{Wide Sharpe} & \thd{Narrow CAGR} & \thd{Wide CAGR} \\
+\midrule
+Live 35/30/20/15          & 0.686 & \bad{0.569} & 9.39\% & \bad{7.83\%} \\
+Momentum only             & 0.651 & \bad{0.563} & 13.87\% & \bad{12.77\%} \\
+Momentum 90 / low-vol 10  & 0.730 & \bad{0.678} & 11.56\% & \bad{10.69\%} \\
+\bottomrule
+\end{tabular}
+\caption{The wider universe lost all six pairings. Annual alpha on the live
+weights also flips sign, from $+0.87\%$ ($t=0.47$) to $-0.39\%$ ($t=-0.21$).
+Turnover was unaffected, so churn was never the mechanism.}
+\end{table}
+
+Two caveats keep the question open rather than settled. That test screened
+1{,}560 funds on dollar volume alone, which is a materially lower-quality set
+than 925 screened on size and fee, so it does not test the proposal actually on
+the table. And the curated list was written in 2026 and applied to 2011--2026
+history, so it carries survivorship bias that flatters the narrow side by an
+amount nobody has quantified.
+
+\subsection{Which step is doing the work? Neither}
+
+The obvious question, and it had not been asked until the operator asked it on
+2026-09-12: if a person chooses 578 funds out of 2{,}226 and the model then picks
+30, which decision matters? The test is a decomposition. Four arms, same panel,
+same 5 bps, point-in-time eligibility, 133 monthly rebalances 2011--2026.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{6.4cm} R{1.7cm} R{1.5cm} R{1.5cm} R{1.7cm}}
+\toprule
+\thd{Arm} & \thd{CAGR} & \thd{Vol} & \thd{Sharpe} & \thd{Worst fall} \\
+\midrule
+A. all 4{,}019 eligible, equal weight   & 8.38\% & 13.3\% & 0.56 & $-31.4\%$ \\
+B. all 613 curated, equal weight        & 8.86\% & 13.9\% & 0.58 & $-31.4\%$ \\
+C. curated $+$ factors, top 30          & \bad{7.36\%} & 12.3\% & 0.52 & $-30.3\%$ \\
+D. curated $+$ \emph{random} 30 (200 draws) & 7.90\% & 14.1\% & 0.51 & $-31.5\%$ \\
+\midrule
+SPY                                     & 14.10\% & 17.0\% & 0.78 & $-33.7\%$ \\
+ACWI                                    & 10.34\% & 17.0\% & 0.58 & $-33.5\%$ \\
+\bottomrule
+\end{tabular}
+\caption{The curation is worth $+0.48$pp/yr. The factor selection is worth
+$-0.54$pp/yr against drawing thirty names at random from the same list.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{img/curation_vs_selection.png}
+\caption{The live top-30 sits at the \bad{21st percentile} of 200 random draws
+from its own universe. Holding all 613 curated funds equal-weight beats it by
+1.5pp/yr, and so does holding all 4{,}019 eligible funds.}
+\end{figure}
+
+\begin{verdictbox}[Stated plainly]
+\textbf{Neither step adds return.} The hand-written list is worth about half a
+point a year. The factor scoring \emph{costs} about half a point a year against
+random selection from the same list, and lands in the bottom quartile of random
+draws. What the model does deliver is risk: $12.3\%$ volatility against $14.1\%$
+for random, and the shallowest drawdown of the four arms. That is the whole of
+its contribution, and it is an argument for a low-volatility rule, not for a
+factor model.
+\end{verdictbox}
+
+Two caveats, both of which cut against reading too much into it. Arm~C uses the
+three-factor score cache at \emph{equal} weights, not the live four-factor
+$35/30/20/15$ --- the diagnostic does not load fundamentals, so value is absent
+from every backtest in this repository, which is itself a defect (\S10). And
+every level here is flattered by survivorship, since the panel holds funds that
+exist today; the comparison between arms is fair, the absolute numbers are not.
+
+\subsection{The replacement, and its precondition}
+
+The whitelist cannot simply be deleted, because the contamination problem it
+solved is real. The precondition is a screen that detects leverage from
+behaviour rather than from ticker strings:
+\texttt{leverage\_detector.py} regresses each fund on the best-fitting
+candidate underlying and flags a mechanical multiple (high $|\beta|$ with the
+near-perfect $R^2$ only a multiple produces), a materially negative $\beta$,
+or a volatility above any unlevered fund's ceiling. On the live panel it
+catches 38 of 39 known levered and inverse products with \good{zero false
+positives} across 52 legitimate funds. Only with that in place does a
+rules-based universe become safe to test.
+
+%======================================================================
+\section{The factors do not deliver a premium here}
+
+The canonical test, never previously run in this repository: sort the universe
+by each factor at every rebalance, form quintile portfolios, and measure the
+long-short spread $Q_1 - Q_5$, which isolates the factor from market beta.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{2.4cm} C{1.8cm} R{1.9cm} R{1.1cm} R{2.3cm} R{1.3cm}}
+\toprule
+\thd{Factor} & \thd{Monotonic} & \thd{$Q_1-Q_5$} & \thd{$t$} & \thd{Top30$-$Bot30} & \thd{$t(\alpha)$} \\
+\midrule
+Momentum       & \good{Yes} & \good{$+5.13\%$} & $+1.46$ & \good{$+8.36\%$} & $+1.58$ \\
+Quality        & No         & $+2.14\%$        & $+0.78$ & \bad{$+0.38\%$}  & $-0.18$ \\
+Low volatility & No         & $-5.74\%$        & $-1.15$ & $-7.02\%$        & \good{$+3.20$} \\
+Value          & No         & \bad{$-3.67\%$}  & $-1.44$ & \bad{$-3.72\%$}  & $+0.50$ \\
+\bottomrule
+\end{tabular}
+\caption{Annualised, 631 funds, 188 monthly rebalances, 5 bps. Only momentum
+orders correctly across quintiles. Quality's top-30 versus bottom-30 spread is
+statistically and economically zero, on a factor carrying 30\% of the score.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{img/factor_quintile_returns.png}
+\caption{A working factor declines monotonically from $Q_1$ to $Q_5$. Momentum
+does. Quality is flat. Low volatility runs backwards, because sorting
+\emph{funds} by volatility sorts by asset class.}
+\end{figure}
+
+\subsection{Low volatility is a beta dial}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{3.0cm} R{1.9cm} R{1.7cm} R{1.4cm} R{1.9cm} R{1.3cm}}
+\toprule
+\thd{Quintile} & \thd{Return} & \thd{Vol} & \thd{$\beta$} & \thd{$\alpha$/yr} & \thd{$t(\alpha)$} \\
+\midrule
+$Q_1$ calmest & 3.42\%  & 3.7\%  & 0.13 & $+0.34\%$ & $+0.36$ \\
+$Q_3$         & 10.56\% & 15.8\% & 0.89 & $-2.02\%$ & $-1.67$ \\
+$Q_5$ wildest & 7.05\%  & 21.7\% & 1.15 & \bad{$-7.59\%$} & \bad{$-3.39$} \\
+\bottomrule
+\end{tabular}
+\caption{$Q_1$ at 3.7\% volatility and $\beta = 0.13$ is bond and cash funds,
+not defensive equity. The betting-against-beta result is real and strongly
+significant --- high-volatility funds destroy value --- but the mechanism is
+allocation, not selection. This 20\% weight is what produces the portfolio's
+$\beta \approx 0.5$.}
+\end{table}
+
+The practical consequence, stated plainly: \textbf{the observed tilt toward
+low-volatility, high-yield holdings is the specification working as written, not
+a discovery.} The portfolio is conservative by construction.
+
+\subsection{The control that settles it}
+
+If the implementation were at fault, the off-the-shelf factor products would
+have worked. Over 2013--2026: MTUM 0.73, QUAL 0.73, USMV 0.68, VLUE 0.66, SIZE
+0.62, an equal-weight suite 0.74 --- against SPY's 0.76, with every alpha
+insignificant or negative.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{img/factor_etf_control.png}
+\caption{Not one canonical factor ETF beat the index over this period. The
+last fifteen years have been a factor drawdown, which AQR themselves have
+documented; this is not primarily a failure of our code.}
+\end{figure}
+
+\subsection{What this repository actually computes}
+
+An important distinction, since the factors are named after published research.
+The repository's ``quality'' is $40\%$ trailing Sharpe, $30\%$ drawdown
+resilience and $30\%$ return stability --- all \emph{price} statistics. AQR's
+QMJ is gross profitability, growth, safety and payout --- all \emph{accounting}
+data, unavailable here (FMP's \texttt{etf/holdings} returns HTTP 402 and
+\texttt{ratios-ttm} is empty for ETFs, which do not file 10-Ks). ``Value'' is
+trailing dividend yield, not book-to-market. Only momentum matches its published
+definition.
+
+Furthermore, AQR's premia are documented \emph{long-short at the security
+level}. This strategy applies the same sorts \emph{long-only to fund wrappers},
+each already a diversified portfolio. \textbf{It should never have been expected
+to inherit the published premia}, and that is a better explanation of the
+results than ``factors do not work''.
+
+%======================================================================
+\section{Benchmark selection}
+
+The portfolio's holdings include VYMI, DFIV, SCHY, DBEU, IDV, EWC, DTH, AVDV,
+INTF and WDIV. A two-factor decomposition on US and non-US equity,
 \begin{equation}
-\text{Value}_i = 0.60 \cdot z(\text{DividendYield}_i) + 0.40 \cdot z(-\text{ExpenseRatio}_i)
+r_{p,t} - r_{f,t} = \alpha + \beta_{\mathrm{US}}\big(r_{\mathrm{SPY},t} - r_{f,t}\big)
+ + \beta_{\mathrm{exUS}}\big(r_{\mathrm{VEU},t} - r_{f,t}\big) + \varepsilon_t
 \end{equation}
+gives $\beta_{\mathrm{US}} = 0.43$ and $\beta_{\mathrm{exUS}} = 0.13$: the book
+is \textbf{24\% non-US} with total equity beta $0.56$ and $R^2 = 0.63$.
 
-\textbf{What each component contributes.} Dividend yield is the canonical fund-level value tilt for ETFs --- funds like SCHD, VYM, HDV, and VTV that hold value-tilted holdings publish materially higher trailing yields than growth-oriented funds like VUG, VGT, and QQQ. It is a real cross-sectional signal, not a fee preference. Expense ratio contributes the cost-efficiency component: for two funds with similar yield, the cheaper one is a better long-run compounder. Both components are $z$-score-normalised on the current cross-section before the blend.
+Over 2011--2026 the S\&P 500 beat ACWI by $3.75$ points a year. Benchmarking a
+partly-global, half-beta portfolio against US large-cap therefore measures the
+US-versus-world spread, not the strategy.
 
-\textbf{Data source.} Real per-fund dividend yield is computed as $\texttt{lastDividend} / \texttt{price}$ from Financial Modeling Prep's \texttt{stable/profile} endpoint. Real per-fund expense ratio comes from the \texttt{stable/etf/info} endpoint. Both are cached weekly to \texttt{\textasciitilde/trade\_data/ETFTrader/processed/etf\_fundamentals.parquet} by \texttt{scripts/refresh\_fundamentals.py}. Rankings verified on 2026-07-10: SCHD 1.04, HDV 0.81, VYM 0.56, VTV 0.38, VOO $-0.04$, VUG $-0.39$, VGT $-0.50$, ARKK $-1.81$ --- the expected value ordering.
+\begin{table}[H]
+\centering
+\begin{tabular}{L{4.6cm} R{2.2cm} R{2.2cm} R{2.6cm}}
+\toprule
+\thd{Hurdle} & \thd{$\alpha$/yr} & \thd{$t(\alpha)$} & \thd{Vol-matched excess} \\
+\midrule
+S\&P 500                          & $+0.87\%$ & $+0.47$ & $-1.20\%$ \\
+MSCI ACWI                         & \good{$+2.73\%$} & $+1.48$ & \good{$+2.51\%$} \\
+$0.56\,$ACWI $+\,0.44\,$AGG       & $+2.49\%$ & $+1.37$ & $+0.53\%$ \\
+\bottomrule
+\end{tabular}
+\caption{Same portfolio, same data, three hurdles. The beta-matched blend is the
+strictest and the most honest: against a passive mix of the exposures the
+portfolio actually holds, the volatility-matched excess is $+0.53\%$/yr. When a
+conclusion depends this much on the hurdle, the defensible reading is the
+strictest one --- the portfolio roughly \emph{matches} a passive replication of
+its own exposures.}
+\end{table}
 
-\textbf{Residual gap.} Fund-level weighted P/E and P/B are still absent. The FMP endpoints that publish these (\texttt{key-metrics-ttm}, \texttt{ratios-ttm}) aggregate 10-K filings and return zero rows for ETFs at any subscription tier because ETFs do not file 10-Ks. Adding true weighted-average P/E would require holdings-level aggregation via \texttt{etf/holdings} (Ultimate tier) or a Morningstar-class source. Documented as an open enhancement in \S\ref{sec:testing}. Current implementation delivers approximately 60\% of the intended value composite.
+%======================================================================
+\section{Out-of-sample validation, and why the weights stay}
 
-\textbf{Why AQR uses value:} It is the oldest and most-studied factor (Fama \& French 1993). Tends to work when growth and momentum break (2000--2002, 2022). Yield-based value is a defensible, slowly-varying subset of the full academic tilt.
+A configuration search over this dataset produced an apparently strong result:
+momentum $0.9$ / low-volatility $0.1$ with a close-triggered stop reached
+Sharpe $0.785$ and an ACWI alpha of $+4.72\%$ $(t = 2.09)$. That result does not
+survive honest validation.
 
-\subsection{Factor Integration}
+The test is of the \emph{selection procedure}, not the selected answer. At each
+of ten annual folds, the configuration with the highest in-sample Sharpe is
+chosen from a pre-registered menu of five weight vectors $\times$ three stop
+treatments using only prior data, then applied for the following twelve months.
 
-\begin{equation}
-\text{Score}_i = \text{Mom}_i^{0.35} \times \text{Qual}_i^{0.30} \times \text{Vol}_i^{0.20} \times \text{Val}_i^{0.15}
-\end{equation}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{img/walkforward_is_vs_oos.png}
+\caption{In-sample Sharpe was a stable $0.74$--$1.01$ across every fold.
+Realised out-of-sample Sharpe ranged from $-0.65$ to $+3.21$, with correlation
+$r = -0.08$ to the in-sample figure. Backtested Sharpe carries no information
+about the next twelve months.}
+\end{figure}
 
-Each factor is first converted to a percentile rank in [0,1]. The integrated score is the weighted geometric mean of ranks.
+\begin{table}[H]
+\centering
+\begin{tabular}{L{5.3cm} R{1.6cm} R{1.4cm} R{1.5cm} R{2.0cm}}
+\toprule
+\thd{Out of sample 2016--2026} & \thd{Return} & \thd{Sharpe} & \thd{Worst fall} & \thd{$\alpha$ vs ACWI} \\
+\midrule
+Selection procedure (honest)      & 8.68\%  & 0.57 & $-26.1\%$ & $+0.79\%$ $(t\,0.31)$ \\
+Momentum 90/10 + close stop \emph{(hindsight)} & 12.51\% & 0.82 & $-18.7\%$ & $+4.74\%$ $(t\,1.60)$ \\
+Current policy, no stop           & 9.51\%  & 0.65 & $-24.9\%$ & $+1.65\%$ $(t\,0.71)$ \\
+Current policy + intraday stop \textbf{(live)} & \bad{7.53\%} & \bad{0.56} & $-19.9\%$ & $+1.36\%$ $(t\,0.53)$ \\
+MSCI ACWI                         & 12.83\% & 0.67 & $-33.5\%$ & --- \\
+\bottomrule
+\end{tabular}
+\caption{Pre-registered decision rule: implement only if the procedure beats
+both the live strategy and ACWI. It beats the live strategy by $0.010$ of Sharpe
+(noise) and \bad{loses to ACWI by $0.107$}. \textbf{Verdict: do not implement.}
+The $0.25$ gap between the honest $0.57$ and the hindsight $0.82$ is the scale
+of the overfitting.}
+\end{table}
 
-\textbf{Why geometric mean, not arithmetic:} Geometric-mean integration penalises weakness on any one factor. An ETF in the 90th percentile on three factors but the 20th on one ranks below an ETF in the 70th percentile on all four. This ``multi-factor consistency'' requirement --- explicitly the key insight from AQR's factor-integration research --- rejects one-trick candidates in favour of broadly-strong candidates. Arithmetic integration would allow one strong factor to compensate for weakness on the others.
+\textbf{Therefore the weights are retained at 35/30/20/15.} Not because they are
+correct --- quality earns nothing and value is negative in this sample --- but
+because changing them on the basis of backtested Sharpe is precisely the
+procedure that just failed validation. The one encouraging detail is that the
+momentum-tilted design sits on a \emph{plateau} rather than a spike: perturbing
+the trail to 8/12/15\%, $N$ to 20/40, and the weights to 80/20 or 70/30 keeps
+Sharpe in $0.72$--$0.79$. Only pure momentum with no low-volatility sleeve
+collapses ($0.59$), which confirms the low-volatility component is doing real
+risk work.
 
-\subsection{Portfolio Construction}
+%======================================================================
+\section{The trailing stop: an emotional requirement, honestly labelled}
 
-\begin{enumerate}[noitemsep]
-    \item Score every ETF in the filtered universe.
-    \item Rank descending.
-    \item Take the top 30 (raised from 20 on 2026-07-10 --- see Change Log).
-    \item Assign exponential rank weights: $w_i \propto e^{-\text{rank}_i / 30}$, normalised to sum to 1.
-    \item Apply weight bounds: minimum 2\%, maximum 15\%.
+\begin{verdictbox}[Stated plainly]
+The 10\% GTC trailing stop is the operator's requirement for being able to hold
+the position through a decline. \textbf{The evidence does not support it as a
+return or risk-adjusted improvement.} It is retained as a behavioural
+commitment device --- its purpose is to make the strategy holdable, which is a
+real and legitimate requirement, not a performance claim.
+\end{verdictbox}
+
+Modelled as IB actually holds it --- GTC, one order per BUY or EXTEND, high-water
+marks never re-anchored, triggering on the intraday low:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{4.9cm} R{1.6cm} R{1.4cm} R{1.5cm} R{1.6cm} R{1.5cm}}
+\toprule
+\thd{} & \thd{Return} & \thd{Sharpe} & \thd{Sortino} & \thd{Worst fall} & \thd{Stops/yr} \\
+\midrule
+No stop                     & \good{9.51\%} & \good{0.70} & \good{0.95} & $-24.9\%$ & --- \\
+10\% trail, intraday        & 7.20\%        & 0.58        & 0.79        & $-20.3\%$ & 55 \\
+10\% trail + no re-entry    & 7.35\%        & 0.60        & 0.83        & \good{$-19.9\%$} & 44 \\
+\bottomrule
+\end{tabular}
+\caption{The trade is $2.2$ points of annual return for $5.0$ points of
+drawdown. Sharpe and Sortino both fall, so the stop is not improving
+risk-adjusted return --- it is buying a lower peak-to-trough at a price. The
+average stopped trade realises $-3.9\%$ and only $16\%$ of stops are in profit:
+the trail is cutting positions on noise, not protecting gains.}
+\end{table}
+
+\subsection{Why a 10\% stop does not cap the drawdown at 10\%}
+
+The question is natural and the answer is instructive. Each tranche's loss from
+its own high-water mark is bounded by the trail distance. The \emph{portfolio}
+drawdown is not, because losses compound across successive holding periods. The
+worst episode ran from 26 January 2018 to 3 January 2019 --- 342 days --- with a
+worst single month of $-8.8\%$, inside what the trail permits, and thirteen
+months compounding to $-19.5\%$: stopped out, re-entered at the next rebalance,
+stopped out again.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.86\textwidth]{img/stop_tranche_drawdown.png}
+\caption{Persistent stops cap each position near its own peak. Deeper portfolio
+falls require the loss to repeat across positions, which is what a grinding
+decline does and a crash does not.}
+\end{figure}
+
+\subsection{Regime dependence, and the base rate}
+
+Over 50 years the S\&P 500 spent $42.8\%$ of days within $10\%$ of a high,
+$13.4\%$ in sharp declines (median 44 days to trough) and $43.8\%$ inside
+grinding declines (median 516 days to trough). Grinds are only $7$ of $19$
+episodes but consume more calendar time than expansions.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{3.6cm} R{2.0cm} R{2.0cm} R{2.0cm} R{2.0cm}}
+\toprule
+\thd{Regime} & \thd{No stop} & \thd{With stop} & \thd{Impairment} & \thd{DD saved} \\
+\midrule
+Full 2011--2026    & 9.51\%  & 7.35\%  & $-2.16\%$ & $+5.0\%$ \\
+Pre-COVID          & 8.65\%  & 6.27\%  & $-2.38\%$ & \bad{$-1.7\%$} \\
+2023--2026 (sharp) & 17.94\% & 17.14\% & \good{$-0.80\%$} & $+1.1\%$ \\
+2022 (grinding)    & $-9.12\%$ & \bad{$-19.44\%$} & \bad{$-10.32\%$} & \bad{$-3.5\%$} \\
+\bottomrule
+\end{tabular}
+\caption{The stop is nearly free in sharp-correction regimes and ruinous in
+grinding ones: in 2022 it more than doubled the loss \emph{and} deepened the
+drawdown. Roughly one year in five will resemble 2022.}
+\end{table}
+
+\subsection{One change the evidence does support}
+
+The same $10\%$ rule evaluated on \emph{closing} prices rather than intraday
+lows was better in every test, on both universes and both policies. On the
+S\&P 500 itself over 1990--2026: $10.87\%$ versus $9.06\%$ CAGR, Sharpe $0.58$
+versus $0.47$, and it was the only variant of any kind to beat buy-and-hold
+risk-adjusted. Intraday lows trigger on noise that the close does not confirm.
+
+\begin{verdictbox}[Recommendation on the stop]
+Keep it, because it is what makes the portfolio holdable. But move the trigger
+to the closing price, which requires a daily job rather than a GTC TRAIL order,
+since an IB trailing stop is inherently intraday. And implement the no-re-entry
+rule in code --- it currently exists only as operator philosophy and is worth
+$+0.15$ of return and $0.4$ points of drawdown.
+\end{verdictbox}
+
+%======================================================================
+\section{Conclusions}
+
+\begin{enumerate}[leftmargin=1.4em, itemsep=0.25em]
+\item \textbf{This is a conservative global equity portfolio, not smart beta.}
+      $\beta \approx 0.5$, $\sigma = 12\%$, worst fall $-25\%$. It beats ACWI on
+      Sharpe ($0.70$ vs $0.59$) and matches a passive replication of its own
+      exposures. Against the S\&P 500 it underperforms, which is the correct
+      result for a half-beta partly-global book in a US-led decade.
+\item \textbf{The factor premia are not present in this universe.} Only momentum
+      is monotonic; quality and value are zero or negative; low volatility is an
+      allocation dial. No alpha reaches significance.
+\item \textbf{Configuration selection does not generalise} ($r = -0.08$
+      in-sample to out-of-sample). The weights stay where they are.
+\item \textbf{A wider universe does not help.} Tested at 1,560 funds with
+      point-in-time liquidity screening: narrow wins all six pairings, with or
+      without the stop. Turnover was unaffected, so churn was never the issue.
+\item \textbf{The volatility reduction is worth real compound return}
+      ($\approx 0.74$ pp/yr of avoided drag) and the drawdown reduction is worth
+      years of recovery time. This is the portfolio's genuine contribution.
+\item \textbf{The trailing stop is a behavioural commitment, not an edge.}
+      Costs $2.2$ pp/yr for $5.0$ pp of drawdown; catastrophic in grinding
+      markets. Retained deliberately and labelled as such.
 \end{enumerate}
 
-Exponential weighting expresses conviction --- the top-ranked position gets meaningfully more weight than the thirtieth --- while the bounds prevent single-position concentration. The alternative optimiser (\texttt{OPTIMIZER\_TYPE = "mvo"}) is available in the code but not the live default.
+%======================================================================
+\section{Deferred: what a genuine factor strategy would require}
 
-\subsection{Rebalancing}
+Not attempted here, and explicitly the next piece of work:
 
-\begin{enumerate}[noitemsep]
-    \item Scheduled: bimonthly ($\sim$6 times per year).
-    \item Drift-triggered: if any position's actual weight deviates from target by $>$5\%, rebalance.
-    \item In practice, drift triggers dominate; scheduled rebalances rarely fire independently.
+\begin{itemize}[leftmargin=1.3em, itemsep=0.15em]
+\item \textbf{Real factor definitions.} QMJ needs accounting data; HML needs
+      book-to-market. Neither is available on the current data plan. Holdings-level
+      aggregation or a Morningstar-class source is the prerequisite.
+\item \textbf{Security-level rather than wrapper-level sorts}, since that is
+      where the published premia live.
+\item \textbf{Long-short construction}, since the documented premia are spreads,
+      and a long-only top-$N$ cut is mostly market beta.
+\item \textbf{Point-in-time universe eligibility.} The curated list was written
+      in 2026 and applied to 2011--2026 history; that selection bias flatters
+      every backtest here and cannot be quantified without a historical
+      eligibility record.
+\item \textbf{Statistical power.} With $\hat\sigma_\alpha \approx 1.9\%$/yr,
+      detecting a $1\%$ alpha at $95\%$ confidence needs several decades. Fifteen
+      years cannot settle it, and no amount of re-testing this sample will.
+\end{itemize}
+
+%======================================================================
+\section{True state, as of 12 September 2026}
+
+This section is the system of record. It is updated in the same pass as any
+change to the strategy path, and it separates what is \emph{known broken} from
+what is merely \emph{unproven} --- the two are never merged.
+
+\subsection{What actually runs}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{L{3.9cm} L{4.6cm} L{4.6cm}}
+\toprule
+\thd{Component} & \thd{Live behaviour} & \thd{Status} \\
+\midrule
+Price panel & FMP EOD, the \texttt{/full} endpoint & \bad{Defective.} Raw: neither split- nor dividend-adjusted \\
+Universe & Hand-written whitelist, 578 funds & Frozen 2025-10-05; see \S3 \\
+Factors & Momentum, ``quality'', low-vol, value & Computed; quality and value are not what they are named \\
+Weights & 35 / 30 / 20 / 15 & Retained after walk-forward \\
+Selection & Global top 30 by composite score & No diversification constraint \\
+Weighting & $e^{-\mathrm{rank}/30}$, 1.97--5.19\% & Policy bounds not applied \\
+Optimiser & RankBased & MVO present but not live \\
+Trailing stop & 10\% GTC, intraday & Behavioural, not evidenced (\S8) \\
+Entry stop & 12\% & \bad{Displayed, never placed} \\
+Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
+\bottomrule
+\end{tabular}
+\caption{The live system. Three rows are defects rather than choices.}
+\end{table}
+
+\subsection{Known defects}
+
+\begin{enumerate}
+\item \textbf{The price panel is raw.} Unadjusted splits put VGT, VUG, MGK, VO,
+      IWF and HDV in the 0.6th momentum percentile; no dividend adjustment
+      understates every fund by its yield. \emph{Fix in progress: rebuild from
+      \texttt{historical-price-eod/dividend-adjusted}.} Interim mitigation is a
+      \texttt{split} flag in the hygiene screen, which drops the ten affected
+      funds --- a stopgap that excludes the growth complex entirely and is not
+      a fix.
+\item \textbf{The book is one bet, not thirty.} Average pairwise correlation
+      0.62, first principal component 66\%, effective independent bets
+      \bad{1.7 of 30}, and correlation with a plain large-cap value fund
+      \bad{0.949}. Cause is the factor definitions, not the optimiser: capping
+      holdings per correlation cluster moves effective bets only to 2.5, and a
+      cluster cap of one still leaves 0.898 against value.
+\item \textbf{``Quality'' is not quality.} It is Sharpe ratio blended with
+      drawdown resilience and return stability, all from prices. It shares a
+      numerator with momentum and a denominator with the volatility factor, and
+      correlates \bad{0.794} with momentum. It carries 30\% of the weight and is
+      the strongest single correlate of who gets selected (0.830), yet removing
+      it changes only 3 of 30 holdings.
+\item \textbf{``Value'' is dividend yield.} That is why every holding is a
+      dividend fund. It correlates 0.694 with the low-volatility factor.
+      Cached fundamentals have \bad{zero coverage} on P/B and P/E, so the fix
+      needs the fund's own published classification (name, description, asset
+      class), which FMP does return.
+\item \textbf{The weight bounds are decorative.} The policy declares
+      $[2\%, 15\%]$; the rank optimiser never receives them.
+\item \textbf{The entry stop does not exist.} A 12\% figure is displayed and no
+      order is ever placed.
+\item \textbf{Holdings carry no fee or size floor.} AMLP at 1.01\% is 3.8\% of
+      the book; NORW at \$85m of assets is the second-largest position.
 \end{enumerate}
 
-Drift threshold is deliberately wide. Tighter thresholds cause more trading on smaller deviations --- textbook whipsaw. See \S\ref{sec:principles}.
+\subsection{Open questions, with the test that would settle each}
 
-\subsection{Risk Management}
-
-Every entry BUY places a 10\% trailing stop, GTC, on the position. Trailing stops ratchet up as the position appreciates. On any 10\% pullback from the running high, the stop triggers.
-
-Entry stop-loss of 12\% (a bit wider than the trailing stop) accommodates initial-position volatility before the trailing high-water mark establishes.
-
-Cash reserve of \$30{,}000 is held unallocated (lowered from \$70{,}000 on 2026-07-10 to free capital for the widened 30-position basket). This is a static allocation, not a regime-responsive hedge; the T2.1 regime overlay in progress will replace the static reserve with a dynamic risk-off multiplier.
-
-\subsection{Explicit Assumptions}
-
-The strategy assumes:
-
-\begin{itemize}[noitemsep]
-    \item Factor premia (momentum, quality, low-vol, value) will continue to exist over the holding horizon. They may attenuate but do not disappear.
-    \item The rank structure of the universe changes slowly enough that monthly rebalancing captures the signal without significant slippage.
-    \item Retail transaction costs at IB ($\sim$5 bps effective) are small enough not to erode the premium.
-    \item Long-only holds; no short exposure to hedge market drawdown.
-    \item No leverage.
-    \item Trailing stops execute at or near their trigger prices. Gap-down scenarios (weekend news, halt reopens) are unhedged.
-    \item Position selection ignores tax lot-level implications. Tax-lot management is out of scope.
-\end{itemize}
-
-\subsection{Design Principles}
-\label{sec:principles}
-
-Three non-negotiable filters govern every future proposal:
-
-\begin{enumerate}[noitemsep]
-    \item \textbf{Deterministic decides.} Every number reaching the broker comes from code in \texttt{src/}. No LLM output influences a size or weight.
-    \item \textbf{No magical thinking on knobs.} Every parameter traces to research or a repo-recorded backtest. Knobs whose provenance is intuition go on the research backlog.
-    \item \textbf{Slowly varying only.} Whipsaw is evidence of overfitting, not alpha. Long lookbacks are preferred over short. Drift thresholds err high. Regime signals (when added) require hysteresis and minimum dwell time. Factor timing is rejected on principle.
+\begin{enumerate}
+\item \emph{Does a quality-screened wide universe beat the whitelist?} Run the
+      925-fund rules set (assets $>$\$500m, fee $<$75 bps, leverage-screened)
+      against the 578-fund baseline on the rebuilt panel. The existing
+      1{,}560-fund dollar-volume test does not answer this.
+\item \emph{Does the portfolio have alpha at all?} Unresolvable on this sample:
+      $\hat\sigma_\alpha \approx 1.9\%$/yr means detection needs decades.
+\item \emph{Does selection within asset-class buckets help returns?} It raises
+      effective bets from 1.7 to 2.6 and costs 6 bps of fee; the return effect
+      is untested.
+\item \emph{Is the close-triggered stop genuinely better?} It was the only
+      variant to beat buy-and-hold on 50 years of S\&P data, but it cannot be a
+      GTC order and needs a daily job that does not exist.
 \end{enumerate}
 
-%% ============================================================
-\section{Parameters and Weights}
-\label{sec:weights}
-%% ============================================================
-
-\subsection{The Factor Weights}
-
-The weight vector is momentum $=$ 35\%, quality $=$ 30\%, low-volatility $=$ 20\%, value $=$ 15\%. This is an \emph{informed prior}, deliberately regularised away from any in-sample optimum.
-
-\subsubsection{Why not the in-sample winner?}
-
-The July~2026 diagnostic (grid search over the three-factor simplex, momentum/quality/low-vol, on the cached 2021--2026 history) produced in-sample winners uniformly momentum-heavy: 80--90\% momentum, 0--30\% quality, 10--20\% low-vol. Sharpe up to 1.30 on the 3-year window versus $\approx$0.96 for the current policy.
-
-\textbf{This finding was deliberately not acted on.} Three reasons:
-
-\begin{enumerate}[noitemsep]
-    \item \textbf{Single-regime evidence.} 2021--2026 was overwhelmingly momentum-friendly (post-COVID rally, mega-cap tech, AI narrative). Both the 5-year and 3-year windows overlap and sample the same regime. This is not an independent invariance test.
-    \item \textbf{Non-ergodicity.} Equity returns are multiplicative. For a single investor on a single path, the arithmetic mean of returns diverges from the time-average growth rate they actually experience (Peters 2019). A 50\% drawdown requires 100\% subsequent gain to recover, not 50\%. In-sample-Sharpe optimisation understates this asymmetry. Factors that reduce drawdown variance (quality, low-vol) buy protection against the multiplicative losses a single-path investor most needs to avoid. These are insurance premia, not underperforming factors.
-    \item \textbf{Confirmation bias.} The operator is explicitly on record as most concerned about an AI/tech valuation regime unwind. The mechanical winner (90\% momentum) is exactly the exposure that would be worst affected in that scenario. Adopting the in-sample winner would be confirming a bias against the operator's stated risk view.
-\end{enumerate}
-
-\subsubsection{The Constraint Framework}
-
-The 35/30/20/15 vector satisfies three constraints:
-
-\begin{enumerate}[noitemsep]
-    \item \textbf{Ordering: momentum $>$ quality $>$ low-vol $>$ value.} Reflects the ordering of the empirical premia in the AQR literature and the compounding effect that the value implementation is currently a low-fee proxy rather than a true value factor.
-    \item \textbf{No factor below 10\%.} A factor below 10\% receives such a small weight in the weighted geometric mean that it fails to discriminate between candidates. The multi-factor-consistency requirement collapses to a three-factor screen.
-    \item \textbf{No factor above 40\%.} A factor above 40\% dominates the integrated score to the point that single-factor selection would produce nearly the same portfolio. This defeats the multi-factor rationale and re-introduces single-factor tail risk.
-\end{enumerate}
-
-Within those constraints the exact values are round numbers chosen for auditability. They can be reproduced in one sentence to a future maintainer: ``momentum gets the largest weight but capped, quality gets the second-largest, low-vol gets a solid third to hedge whipsaw, value gets the smallest until we fix the proxy.''
-
-\subsubsection{When To Revise}
-
-Revise the weights when at least one of the following is available:
-
-\begin{itemize}[noitemsep]
-    \item Backfilled history to pre-2020 that permits a non-overlapping regime comparison (2011--2015 vs 2021--2026).
-    \item A fund-level P/E or P/B signal added to the value composite (yield + expense ratio blend committed 2026-07-10 partially satisfies this; full P/E/P/B would fully satisfy).
-    \item A deliberate operator-declared factor-level sentiment override, committed to \texttt{configs/etf\_smart\_beta.toml} with a dated research note.
-\end{itemize}
-
-\subsection{Portfolio Construction Parameters}
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.4}
-\begin{tabular}{p{3.5cm}p{2cm}p{9cm}}
-\toprule
-\textbf{Parameter} & \textbf{Value} & \textbf{Justification} \\
-\midrule
-\texttt{num\_positions} & 30 &
-Target holding count. Prior operating configurations without a fixed target produced degenerate 1--2 position portfolios when factor scores were bimodal; the fixed target forces diversification. Raised from 20 to 30 on 2026-07-10 to spread capital more thinly across the top-ranked cohort and reduce single-name idiosyncratic risk in a sideways market. \\
-
-\texttt{min\_weight} & 2\% &
-Position floor. At 30 positions the full basket uses 60\% of NAV at floor, leaving 40\% for over-weight tilts on high-conviction positions. \\
-
-\texttt{max\_weight} & 15\% &
-Position cap. Prevents single-position concentration under the RankBased scheme; the top-ranked ETF cannot receive more than 15\% of NAV. \\
-
-\texttt{tax\_status} & \texttt{taxable} &
-Signals real capital-gains consequences to any future tax-lot / wash-sale logic. \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Factor Calculation Windows}
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.4}
-\begin{tabular}{p{4cm}p{2.5cm}p{7cm}}
-\toprule
-\textbf{Parameter} & \textbf{Value} & \textbf{Justification} \\
-\midrule
-Momentum lookback & 252 days & Jegadeesh \& Titman (1993). 12-month formation window. \\
-Momentum skip & 21 days & Novy-Marx (2012). Avoid short-term reversal. \\
-Quality lookback & 252 days & AQR convention. \\
-Value lookback & 252 days & Unused while value is expense-ratio proxy. \\
-Volatility lookback & 60 days & $\sim$3 months of daily returns. Standard practice. \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Rebalancing Parameters}
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.4}
-\begin{tabular}{p{3.5cm}p{3cm}p{7.5cm}}
-\toprule
-\textbf{Parameter} & \textbf{Value} & \textbf{Justification} \\
-\midrule
-Scheduled frequency & bimonthly ($\sim$6/yr) & Balances signal freshness against turnover. \\
-Drift threshold & 5\% & Round number, defensible per Donohue--Yip (2003). Widening (7.5\%, 10\%) considered before tightening. \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Risk Management Parameters}
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.4}
-\begin{tabular}{p{4cm}p{2cm}p{8cm}}
-\toprule
-\textbf{Parameter} & \textbf{Value} & \textbf{Justification} \\
-\midrule
-Entry stop-loss & 12\% & Slightly wider than trailing stop to accommodate initial position volatility. \\
-Trailing stop & 10\% & Sized to sit above ordinary noise ($\approx$2--3$\sigma$ daily) so it triggers only on genuine trend breaks. \\
-Cash reserve & \$30{,}000 & Lowered from \$70k to \$30k on 2026-07-10. Roughly 8\% of current NAV; freed \$40k for redeployment into the 30-position basket. Static, not regime-responsive --- automatic regime overlay tested and not enabled (\S\ref{sec:testing}). \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Optimiser Priors (MVO variant only)}
-
-The live default optimiser is RankBased. The values below apply only when \texttt{OPTIMIZER\_TYPE = "mvo"}.
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.4}
-\begin{tabular}{p{4cm}p{2cm}p{8cm}}
-\toprule
-\textbf{Parameter} & \textbf{Value} & \textbf{Justification} \\
-\midrule
-Risk aversion $\lambda$ & 1.5 & Standard MVO. Meucci retail range 2--4; 1.5 is risk-tolerant end. \\
-Robustness penalty $\gamma$ & 0.7 & Axioma-style, aggressive. Chosen default. \\
-Turnover penalty & 0.2 & Medium. Chosen default. \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-%% ============================================================
-\section{Testing and Validation}
-\label{sec:testing}
-%% ============================================================
-
-The strategy has been subjected to a systematic multi-regime backtest with pre-registered acceptance criteria. This section replaces the prior ``Current Flaws / adversarial review'' framing: the identified concerns have either been addressed, tested and dismissed, or explicitly accepted after considered judgement. The purpose of this section is to establish, with numbers, that the operating policy is defensible.
-
-\subsection{Test methodology}
-
-Full write-up: \texttt{docs/research/2026-07\_multi\_regime\_results.md} and companion CSV / plots. Headline discipline:
-
-\begin{itemize}[noitemsep]
-    \item \textbf{Universe:} 599-ticker curated smart-beta universe (\texttt{comprehensive\_etf\_list.py} categories minus commodities / currency / volatility products; leveraged and inverse ETFs excluded via \texttt{filter\_universe} in the live pipeline and diagnostic alike). No filter-and-hope on niche exotica.
-    \item \textbf{Data window:} 2011-01-28 to 2026-04-30, 3\,904 trading days ($\sim$15.5 years). Covers EU crisis 2011, taper tantrum 2013, China 2015--16, 2018 Q4, COVID 2020, 2022 rate cycle. Deep enough for a multi-regime verdict; not deep enough to claim ergodicity.
-    \item \textbf{Windows:} results reported for full period, trailing 5-year, trailing 3-year. Robustness of a config is judged by min-metric across the three windows, not the peak in any one.
-    \item \textbf{Pre-registered criteria:} weight change proposed only if a nearby config beats the prior by $\geq 0.10$ Sharpe on the min-across-windows metric. Regime overlay enabled live only if Sortino improves \emph{and} CAGR loss $\leq 2$\%. Clustering enabled only if MaxDD improves $\geq 2$\% and CAGR loss $\leq 1.5$\% across $\geq 2$ windows. Written before results known; not retro-fitted.
-    \item \textbf{Transaction cost model:} 5 bps applied to turnover per rebalance. A retail-plausible estimate; live cost is expected to be modestly higher.
-\end{itemize}
-
-\subsection{Baseline performance}
-
-The current 35/30/20/15 policy, on the curated universe, over 15.5 years:
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{lrrrrr}
-\toprule
-Window & CAGR & Sharpe & Sortino & Max DD & Days \\
-\midrule
-Full (2011--2026) & 13.04\% & 0.51 & 0.62 & --36.9\% & 3\,904 \\
-Trailing 5-year & 12.44\% & 0.52 & 0.69 & --19.1\% & 1\,254 \\
-Trailing 3-year & 19.31\% & 0.97 & 1.30 & --13.4\% & 751 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Context vs SPY same period:} SPY CAGR $\sim$12.15\%, Sharpe $\sim$0.52, MaxDD $\sim$--34.1\%. The strategy adds $\sim$0.9\% CAGR at slightly higher drawdown. A modest, defensible premium --- not a home run, honestly reported.
-
-\textbf{Time-average log-CAGR:} +12.28\%. Under non-ergodic compounding (see \S\ref{sec:weights}) this is the metric that actually accumulates over an operator's investing horizon.
-
-\subsection{Factor weights: empirical validation of the prior}
-
-The 35/30/20/15 vector was chosen as an informed prior from AQR canonical evidence and the ergodicity argument. The empirical question: does a nearby config on the (momentum, quality, low-vol, value) simplex beat it enough to justify a change?
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{lrrrl}
-\toprule
-Config & min Sharpe & mean CAGR & $\Delta$ Sharpe vs prior & Note \\
-\midrule
-\texttt{2b\_momentum\_70} & 0.535 & 17.03\% & +0.024 & Empirical winner \\
-\texttt{2c\_m40\_q35\_v15} & 0.518 & 15.49\% & +0.007 & Nearby-grid best \\
-\texttt{2a\_volatility-0.10} & 0.512 & 15.02\% & +0.001 & Perturbation \\
-$\ldots$ & $\ldots$ & $\ldots$ & $\ldots$ & (11 configs tied on plateau) \\
-\textbf{prior 35/30/20/15} & \textbf{0.511} & \textbf{14.93\%} & \textbf{---} & Reference \\
-\texttt{2b\_quality\_70} & 0.500 & 14.28\% & --0.011 & Loses \\
-\texttt{2b\_volatility\_70} & 0.241 & 9.17\% & --0.270 & Fails badly \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Result:} the prior sits inside a broad plateau of 11 configs sharing min-Sharpe within 0.001. The empirical winner exceeds it by +0.024 --- well inside the pre-registered +0.10 threshold. The 70\% momentum concentration wins narrowly (hinting momentum was the strongest single factor 2011--2026), but the multi-factor prior is preferred on drawdown-adjusted terms (Sortino) and on the design-principle grounds (\S\ref{sec:weights}: insurance premium, non-ergodicity).
-
-\textbf{Verdict: retain 35 / 30 / 20 / 15.} The prior is not the empirical peak but is inside the plateau. No change proposed to \texttt{configs/etf\_smart\_beta.toml}.
-
-\subsection{Regime overlay: tested, not auto-enabled}
-
-An SPY-trend + VIX-level regime overlay (200-day SMA, 10-day hysteresis, 30-day dwell, 0.60 risk-off multiplier) was implemented (\texttt{src/portfolio/regime.py}), unit-tested for look-ahead safety, and backtested across five parameter combinations.
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{lrrrrr}
-\toprule
-Config & CAGR & $\Delta$ CAGR & Sortino & Max DD & $\Delta$ MDD \\
-\midrule
-no\_regime (baseline) & 13.04\% & --- & 0.621 & --36.9\% & --- \\
-\texttt{vix25\_0.80} & 12.20\% & --0.85\% & 0.624 & --32.1\% & +4.8\% \\
-\texttt{vix25\_0.60} & 11.26\% & --1.78\% & 0.610 & --27.1\% & +9.8\% \\
-\texttt{vix25\_0.40} & 10.25\% & --2.79\% & 0.567 & --23.3\% & +13.6\% \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-The one config satisfying CAGR loss $\leq 2$\% gains \emph{0.003} Sortino ($\approx$ zero). On the trailing 5-year window --- which includes the 2022 rate cycle, the regime the overlay should be most useful for --- every regime config \emph{underperforms} the no-regime baseline on both CAGR and Sharpe. The overlay's protection was concentrated in early-window crises (2011, 2015--16); in modern data it costs performance for no drawdown protection.
-
-\textbf{Verdict: do not auto-enable.} The module remains available as an operator-controlled defensive toggle to be applied by hand during acknowledged stress (e.g., a dated commit to \texttt{configs/etf\_smart\_beta.toml} setting an override flag). No automatic behaviour.
-
-\subsection{Correlation clustering: tested, rejected}
-
-A greedy pairwise-correlation cap on top-N selection (126-day rolling correlation window, quarterly refresh) was implemented (\texttt{src/portfolio/clustering.py}), unit-tested, and backtested across $\tau \in \{0.60, 0.70, 0.80, 0.90, 1.00\}$.
-
-\begin{table}[H]
-\centering
-\renewcommand{\arraystretch}{1.3}
-\begin{tabular}{rrrrrr}
-\toprule
-$\tau$ & CAGR & Sharpe & Sortino & Max DD & Verdict \\
-\midrule
-1.00 (baseline) & 13.04\% & 0.511 & 0.621 & --36.9\% & Reference \\
-0.90 & 11.35\% & 0.464 & 0.552 & --39.4\% & Both worse \\
-0.80 & 10.47\% & 0.432 & 0.511 & --41.8\% & Both worse \\
-0.70 & 10.41\% & 0.426 & 0.508 & --46.9\% & Both worse \\
-0.60 & 9.52\% & 0.373 & 0.443 & --51.7\% & Fails badly \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\textbf{Every clustering config makes both CAGR AND drawdown worse.} The design assumption --- that decorrelation buys drawdown protection --- is not supported on this data. Mechanism: the top-scoring cohort is genuinely correlated (dividend-and-quality tilted defensives, or momentum-heavy growth in bull phases); forcing decorrelation pushes selection into lower-scored uncorrelated names that underperform.
-
-\textbf{Verdict: reject.} The clustering module remains in the codebase for future re-examination (perhaps under different factor definitions or a stronger value tilt) but is not enabled and not proposed for enablement.
-
-\subsection{Sober response to prior adversarial concerns}
-
-A short, item-by-item accounting of what has been done since the earlier ``Current Flaws'' review:
-
-\begin{itemize}[noitemsep]
-    \item \textbf{Value factor was a fee proxy (T1.1).} Closed 2026-07-10. Real per-fund dividend yield + expense ratio blend from FMP Premium. Rankings verified (SCHD, HDV, VYM at the top; VUG, VGT, ARKK at the bottom). Fund-level P/E and P/B remain absent because no FMP tier publishes them for ETFs; the current implementation delivers the yield-based subset of the academic value composite. Not a fake factor any more.
-    \item \textbf{Universe was uncurated (implicit).} Now explicit. 599 hand-picked tickers, leverage and inverse enumerated, commodity / currency / volatility categories excluded. The diagnostic and live pipeline use the same screen. Prior backtests showing $-68$\% and $-52$\% drawdowns were artefacts of leveraged ETFs slipping through incomplete filters; the true baseline is $-36.9$\%, in line with SPY.
-    \item \textbf{Correlation blindness (T2.2).} Tested empirically. On multi-regime data, correlation clustering does not improve drawdown --- it worsens it. The concern was reasonable; the empirical answer is that the current top-N-by-score behaviour is not the failure mode we feared.
-    \item \textbf{Regime blindness (T2.1).} Tested empirically. Regime overlay's protection was real in 2011--2015 crises but has disappeared in recent data. Available as a manual toggle; not automatic.
-    \item \textbf{Survivorship bias (T1.2).} Accepted as small. The strategy's momentum/quality screens filter delisting candidates long before they liquidate; residual bias is not worth the engineering cost to correct while the strategy proves out in live use.
-    \item \textbf{Look-ahead risk (T1.3).} Accepted with spot-checks. Both the regime and clustering modules carry explicit look-ahead unit tests. Factor calculations rely on convention (rolling windows on lagged prices); the risk of a hidden $t{+}1$ dependency is judged low. No formal pinning test.
-\end{itemize}
-
-\subsection{Open enhancements --- not defects}
-
-Three items remain worth investigating, framed as improvements rather than flaws:
-
-\begin{itemize}[noitemsep]
-    \item \textbf{CAPE-conditional value tilt.} A regime-conditional weight adjustment based on external market valuation (e.g., trailing S\&P 500 CAPE > 30 $\Rightarrow$ tilt value up by 5\%). Distinct from factor timing (see \S\ref{sec:weights}): the signal is market state, not factor performance. Requires CAPE data source verification and its own design note before implementation.
-    \item \textbf{Fund-level P/E / P/B in value composite.} Would complete the academic value composite. Blocked on data source: FMP publishes neither at any tier; Morningstar Direct or FactSet would deliver it at institutional cost. Revisit after 3--6 months of live evidence.
-    \item \textbf{Score magnitude as expected return.} Currently only rank order is used; exponential rank weighting expresses conviction indirectly. A small A/B against magnitude weighting (softmax on integrated scores) would settle whether the extra information helps. Runtime $\sim$30 seconds; low priority but easy to run.
-\end{itemize}
-
-Factor lookback windows (252 / 21 / 60), rebalance cadence (bimonthly), and risk parameters (10\% trailing stop, 12\% entry stop, 5\% drift threshold, 2--15\% weight bounds) are inherited from convention and the pre-2026 backtest and are considered stable operating choices. Sensitivity work on any of these is a discretionary future investigation, not blocking.
-
-%% ============================================================
-\section{Change Log}
-\label{sec:changelog}
-%% ============================================================
-
-Chronological, most recent first. Each entry cites the closing commit SHA(s). Every commit touching \texttt{configs/etf\_smart\_beta.toml}, \texttt{src/factors/}, \texttt{src/portfolio/}, or the execution scripts must append an entry.
-
-\subsection*{2026-07-10 --- Multi-regime validation suite complete; Executive Summary rewritten with KPI headline}
-
-Full 15.5-year multi-regime backtest on the 599-ticker curated universe, five parameter dimensions, pre-registered acceptance criteria. Documented in \texttt{docs/research/2026-07\_multi\_regime\_results.md}. Baseline (35/30/20/15) delivers CAGR +13.04\%, Sharpe +0.51, Sortino +0.62, MaxDD --36.9\%; alpha vs SPY +0.89\%/yr. Weight prior validated (empirical winner +0.024 Sharpe, threshold was +0.10); regime overlay rejected for auto-enable (Sortino gain +0.003 at CAGR cost --0.85\%; underperforms baseline on trailing 5-year window); correlation clustering rejected (all configs made both CAGR and MaxDD worse). No config changes proposed. Universe screen (\texttt{filter\_universe(use\_curated=True)}) enforced identically in live pipeline and diagnostic. Executive Summary and Testing sections rewritten to lead with the headline KPIs. Commits 61ba98a (curated screen), 29b2efd (results).
-
-\subsection*{2026-07-10 --- T1.1 partial close: real value factor via FMP Premium}
-
-Value factor rewired end-to-end. \texttt{src/factors/value\_factor.py} now blends real per-fund dividend yield (60\% weight) with expense ratio (40\% weight). Fundamentals cache at \texttt{\textasciitilde/trade\_data/ETFTrader/processed/etf\_fundamentals.parquet}, refreshed weekly by \texttt{scripts/refresh\_fundamentals.py} over the union of the defined universe and the price cache (\textasciitilde 5000 tickers). Data source is Financial Modeling Prep Premium tier (\textasciitilde\$44/mo; verified capabilities on 2026-07-10 --- see rule\_verify\_before\_recommending memo). Sanity check: SCHD scores 1.04, VYM 0.56, VTI $-0.05$, VUG $-0.39$, ARKK $-1.81$ --- the expected value ordering. Residual: fund-level P/E and P/B remain unavailable at current FMP tier, documented in T1.1. Commit: 2d4c671 (endpoint verification), plus follow-up wiring.
-
-\subsection*{2026-07-10 --- Position count 20$\rightarrow$30, cash reserve \$70k$\rightarrow$\$30k}
-
-Operator directive following observation that the current 20-name basket has been drifting sideways with the market: raise \texttt{num\_positions} to 30 and lower \texttt{cash\_reserve} to \$30{,}000 in \texttt{configs/etf\_smart\_beta.toml}. Rationale: spread capital more thinly across the ranked top-cohort to reduce single-name idiosyncratic drag, and free approximately \$40k of dormant cash for redeployment. Passes the slowly-varying filter (parameter change, not signal change) and preserves the design invariants (30 $\times$ 2\% floor = 60\% $<$ 100\%; ranking and scoring logic untouched). Related open item: T2.2 correlation clustering --- with a wider basket the marginal decorrelation benefit from clustering is expected to fall, and the experiment should quantify this.
-
-\subsection*{2026-07-10 --- Full rewrite}
-
-Document rewritten from the ground up. Historical version-comparison content (v3 $\rightarrow$ v4 migration story, v4.2 backtest tables, Feb-2026 holdings snapshot) removed. New structure: Executive Summary $\rightarrow$ Strategy Mechanics $\rightarrow$ Parameters and Weights $\rightarrow$ Current Flaws $\rightarrow$ Change Log. Factor definitions and integration rationale promoted into the Mechanics section; the constraint framework (10\%--40\% weight bounds, factor ordering) promoted into the Parameters section. Length approximately halved.
-
-\subsection*{2026-07-09 --- Adversarial review + weight justification (superseded by rewrite)}
-
-Adversarial review commissioned and recorded. Ergodicity-economics justification for retaining the 35/30/20/15 weight vector recorded in the Factor Framework section. Design Principles (deterministic decides, no magical thinking, slowly varying) recorded as non-negotiable filters. Level-1 factor-weight diagnostic produced at \texttt{docs/research/2026-07\_factor\_weight\_diagnostic.md}. Commits d9826dc, 2198273, 6a14212.
-
-\subsection*{2026-02-15 --- Prior v4.2 design (historical, retained for context)}
-
-Prior design documented 30 positions, 3--8\% weight bounds, quarterly rebalance, Robust MVO default. Backtested 12.1\% CAGR / 0.64 Sharpe over 2021--2026. Live configuration diverged from this design in three places (position count, weight bounds, default optimiser) and the 2026-07 rewrite reconciled the document to what is actually running.
+%======================================================================
+\section*{Changelog}
+\addcontentsline{toc}{section}{Changelog}
+
+\textbf{v10.0 (12 September 2026)} --- \bad{Records that the live price panel is
+raw}: neither split- nor dividend-adjusted, which put the entire large-cap
+growth complex in the bottom percentile of momentum and measured momentum as
+price return where every backtest used total return. The historical results in
+\S4--\S7 ran on a clean adjusted panel and are internally sound, but they no
+longer describe the live system, so every live-universe number is being re-run
+on a rebuilt panel. Adds \S3 on the universe --- the hand-written whitelist, why
+it exists, the 1{,}604 funds it removes and the 496 it misses --- which this
+document had never disclosed. Adds \S10, the true-state section, with known
+defects separated from open questions. Adds the behavioural leverage detector
+that makes a rules-based universe testable, and a \texttt{split} screen in
+series hygiene.
+
+\textbf{v9.0 (12 September 2026)} --- Reframed honestly as a conservative
+portfolio. Adds the recovery and volatility-drag mathematics, quintile-spread
+factor tests, the ACWI and beta-matched hurdles, the walk-forward verdict, and
+the correct tranche model of the trailing stop. \bad{Withdraws} the
+momentum-90/10 recommendation of the working session: it failed out-of-sample
+validation. Labels the trailing stop as a behavioural requirement.
+
+\textbf{v8.0} --- First rebuild on clean data. Correct as far as it went, but
+recommended a weight change that subsequent walk-forward testing rejected, and
+modelled the trailing stop with monthly-reanchored high-water marks, which
+understated both its cost and its trigger frequency.
+
+\textbf{v7.0} --- \bad{Contained a false headline} (that the live account ran
+$\approx$70/30 momentum/value; it did not --- the defect was confined to the
+backtest path) and an \bad{invalid} Sharpe comparison with mismatched risk-free
+bases.
+
+\textbf{v6.0} --- Restyled for brevity; \bad{cut the mechanics, parameter, MVO
+and benchmark sections} and was correctly rejected as commentary.
+
+\textbf{v5.x (10 July 2026)} --- \bad{Validation withdrawn in full.} It tested a
+momentum-only strategy (quality and low-volatility returned NaN at every
+rebalance date and were silently replaced by a constant) on spliced price data
+(raw before 2021-02-16, dividend-adjusted after) against a dividend-starved
+benchmark, over a universe containing dead and leveraged funds, using an
+incorrect downside-deviation formula and a hardcoded 4\% risk-free rate applied
+to only one side of the comparison. The claimed ``$+0.9\%$/yr premium over SPY at
+comparable drawdown'' was never real.
 
 \end{document}

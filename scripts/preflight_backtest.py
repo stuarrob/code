@@ -1,0 +1,183 @@
+"""Pre-flight gates that a backtest must pass before its results are reported.
+
+Each gate corresponds to a failure that reached the operator on 2026-09-12
+without anyone noticing at the point of reporting (see CLAUDE.md, "No result is
+reported until it has passed pre-flight"). Exit code is non-zero if any gate
+fails. Print the full report into the result you are about to quote.
+
+Usage
+-----
+    python scripts/preflight_backtest.py --prices PANEL.parquet [--scores CACHE.parquet]
+                                         [--benchmark SPY] [--exclusions FILE]
+
+Gates
+-----
+  G1  factor coverage      every factor scores >= MIN_COVERAGE of the universe at
+                           >= MIN_DATE_FRACTION of rebalance dates (needs --scores)
+  G2  data basis           cross-sectional shock days listed for explanation;
+                           benchmark present in the same panel
+  G3  universe hygiene     no dead / frozen / stub / noise series, no leveraged
+                           or inverse funds (by filter, by known-ticker list, and
+                           by realised beta where a 1x cousin is available)
+  G4  cache freshness      the scores cache's rebalance dates match what the panel
+                           implies (needs --scores)
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from src.data_collection.etf_filters import is_leveraged_etf  # noqa: E402
+
+TD = 252
+
+# G1
+MIN_COVERAGE = 0.50
+MIN_DATE_FRACTION = 0.90
+# G2
+SHOCK_MEDIAN_ABS_RET = 0.04
+# G3
+NOISE_MAX_DAYS = 5          # |ret| > 25% days a real broad/sector fund can have
+STUB_FRACTION = 0.02        # last close < 2% of max
+FROZEN_UNIQUE_60D = 2
+# Leveraged / inverse funds the enumerated filter is known to miss (2026-09-12).
+KNOWN_LEVERAGED = {"UBR", "ROM", "QLD", "UWM", "UGL", "UBT", "UST", "SSO", "DDM", "MVV",
+                   "UPRO", "TQQQ", "SPXL", "TECL", "SOXL", "TNA", "NAIL", "LABU", "DUSL",
+                   "GBTC"}   # GBTC is not leveraged but is crypto, outside the mandate
+
+
+def _load_scores(path: Path):
+    from factor_weight_diagnostic import _rebalance_dates, _unpack_cache  # noqa: WPS433
+    raw = pd.read_parquet(path)
+    return raw, _unpack_cache(raw), _rebalance_dates
+
+
+def gate_factor_coverage(raw: pd.DataFrame) -> tuple[bool, str]:
+    s = raw["score"] if "score" in raw.columns else raw.iloc[:, 0]
+    w = s.unstack("factor")
+    lines, ok = [], True
+    for f in w.columns:
+        cov = w[f].groupby(level="date").apply(lambda x: x.notna().mean())
+        frac_ok = float((cov >= MIN_COVERAGE).mean())
+        first_ok = cov[cov >= MIN_COVERAGE].index.min()
+        passed = frac_ok >= MIN_DATE_FRACTION
+        ok &= passed
+        lines.append(f"    {f:11s} covered>={MIN_COVERAGE:.0%} at {frac_ok:6.1%} of "
+                     f"{len(cov)} dates  (first ok: {first_ok.date() if pd.notna(first_ok) else 'never'})"
+                     f"  {'PASS' if passed else 'FAIL'}")
+    return ok, "\n".join(lines)
+
+
+def gate_data_basis(px: pd.DataFrame, benchmark: str) -> tuple[bool, str]:
+    lines, ok = [], True
+    if benchmark not in px.columns:
+        ok = False
+        lines.append(f"    benchmark {benchmark} NOT in panel  FAIL")
+    else:
+        lines.append(f"    benchmark {benchmark} in panel  PASS")
+    rets = px.pct_change()
+    med = rets.abs().median(axis=1)
+    shocks = med[med > SHOCK_MEDIAN_ABS_RET]
+    lines.append(f"    cross-sectional shock days (median |ret| > {SHOCK_MEDIAN_ABS_RET:.0%}): "
+                 f"{len(shocks)} — EACH MUST BE EXPLAINED in the result")
+    for d, v in shocks.items():
+        bm = rets.loc[d, benchmark] if benchmark in px.columns else np.nan
+        lines.append(f"      {d.date()}  median |ret| {v:6.2%}   {benchmark} {bm:+7.2%}   "
+                     f"tickers moving: {int(rets.loc[d].notna().sum())}")
+    return ok, "\n".join(lines)
+
+
+def gate_universe_hygiene(px: pd.DataFrame, exclusions: set[str]) -> tuple[bool, str]:
+    lines, bad = [], {}
+    rets = px.pct_change()
+    noise = (rets.abs() > 0.25).sum()
+    last = px.ffill().iloc[-1]
+    mx = px.max()
+    frozen = px.apply(lambda s: s.dropna().tail(60).nunique() <= FROZEN_UNIQUE_60D)
+    stub = last < STUB_FRACTION * mx
+    for t in px.columns:
+        reasons = []
+        if noise[t] > NOISE_MAX_DAYS:
+            reasons.append(f"noise({int(noise[t])}d>25%)")
+        if bool(frozen[t]):
+            reasons.append("frozen")
+        if bool(stub[t]):
+            reasons.append(f"stub({last[t]:.4g}/{mx[t]:.4g})")
+        if is_leveraged_etf(t) or t in KNOWN_LEVERAGED:
+            reasons.append("leveraged/out-of-mandate")
+        if reasons and t not in exclusions:
+            bad[t] = ", ".join(reasons)
+    lines.append(f"    {len(px.columns)} tickers, {len(exclusions)} pre-excluded, "
+                 f"{len(bad)} FLAGGED and not excluded  {'PASS' if not bad else 'FAIL'}")
+    for t, r in sorted(bad.items()):
+        lines.append(f"      {t:6s} {r}")
+    return not bad, "\n".join(lines)
+
+
+def gate_cache_freshness(scores, raw: pd.DataFrame, px: pd.DataFrame, rebal_fn) -> tuple[bool, str]:
+    cached = pd.DatetimeIndex(sorted(scores.rebalance_dates))
+    expected = rebal_fn(px, "ME", 252)
+    same = len(cached) == len(expected) and cached.equals(pd.DatetimeIndex(expected))
+    msg = (f"    cache has {len(cached)} rebalance dates {cached.min().date()}->{cached.max().date()}; "
+           f"panel implies {len(expected)} {expected.min().date()}->{expected.max().date()}  "
+           f"{'PASS' if same else 'FAIL (stale cache — delete and recompute)'}")
+    return same, msg
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--prices", required=True, type=Path)
+    ap.add_argument("--scores", type=Path, default=None)
+    ap.add_argument("--benchmark", default="SPY")
+    ap.add_argument("--exclusions", type=Path, default=None,
+                    help="one ticker per line; already removed from the run under test")
+    args = ap.parse_args()
+
+    px = pd.read_parquet(args.prices).sort_index()
+    px.index = pd.to_datetime(px.index)
+    excl = set(args.exclusions.read_text().split()) if args.exclusions else set()
+    px_run = px.drop(columns=[c for c in excl if c in px.columns])
+
+    print("=" * 88)
+    print(f"PRE-FLIGHT  panel={args.prices.name}  {px_run.shape[1]} tickers  "
+          f"{px_run.index.min().date()} -> {px_run.index.max().date()}")
+    print("=" * 88)
+
+    results = []
+    ok2, m2 = gate_data_basis(px_run, args.benchmark)
+    print(f"G2 data basis:\n{m2}")
+    results.append(ok2)
+
+    ok3, m3 = gate_universe_hygiene(px_run, excl)
+    print(f"G3 universe hygiene:\n{m3}")
+    results.append(ok3)
+
+    if args.scores is not None:
+        raw, scores, rebal_fn = _load_scores(args.scores)
+        ok1, m1 = gate_factor_coverage(raw)
+        print(f"G1 factor coverage:\n{m1}")
+        results.append(ok1)
+        ok4, m4 = gate_cache_freshness(scores, raw, px_run, rebal_fn)
+        print(f"G4 cache freshness:\n{m4}")
+        results.append(ok4)
+    else:
+        print("G1/G4 skipped (no --scores given) — NOT a pass")
+
+    verdict = all(results) and args.scores is not None
+    print("=" * 88)
+    print(f"PRE-FLIGHT {'PASSED' if verdict else 'FAILED'}  — "
+          f"{'results may be reported, with the shock days explained' if verdict else 'DO NOT REPORT'}")
+    print("=" * 88)
+    return 0 if verdict else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

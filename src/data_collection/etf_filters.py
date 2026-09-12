@@ -62,6 +62,39 @@ LEVERAGED_ETFS = {
     "AGD",                          # 2x precious metals
     "TAWK", "MJIN",                 # 2x thematic bull
     "SOXX_dup_placeholder",         # sentinel; SOXL already listed
+
+    # Added 2026-09-12. UBR (2x MSCI Brazil) passed this filter and was held by
+    # the backtest; ROM/QLD/UWM/UBT/UST were absent too. The rest of the
+    # ProShares Ultra / UltraShort and Direxion Daily families follow, so a
+    # future curation slip cannot let a levered fund through on the ticker
+    # alone. Direction is deliberately conservative: a wrong entry here loses
+    # one candidate, a missing one buys leverage with real money.
+    # ProShares Ultra (2x) long
+    "UBR", "ROM", "QLD", "UWM", "UBT", "UST", "USD", "UMDD", "UBIO", "ULE",
+    "EFO", "EET", "EZJ", "UXJ", "UPW", "UYM", "UJB",
+    # ProShares UltraShort (-2x) / Short
+    "SDS", "QID", "DOG", "SH", "PSQ", "RWM", "SJB", "SRTY", "SDOW", "SQQQ",
+    "SPXU", "TWM", "EEV", "EFU", "EPV", "SIJ", "SCC", "SZK", "SDP", "SSG",
+    "REW", "SKF", "SMDD", "SBB", "SPXS",
+    # Direxion Daily (3x) bull
+    "SPXL", "NAIL", "DUSL", "DFEN", "DPST", "DRN", "EURL", "BRZU", "KORU",
+    "RETL", "HIBL", "WEBL", "UTSL", "TPOR", "CWEB", "CHAU", "INDL", "RUSL",
+    "TQQQ", "UPRO", "UDOW", "URTY", "TNA", "FAS", "CURE", "LABU", "SOXL",
+    "TECL", "ERX", "TMF", "TYD", "NUGT", "JNUG", "MIDU", "YINN", "WANT", "PILL",
+    # Direxion Daily (3x) bear
+    "TZA", "FAZ", "SOXS", "TECS", "LABD", "DRV", "TMV", "TYO", "ERY", "DUST",
+    "JDST", "YANG", "EDZ", "HIBS", "WEBS", "SPXS",
+    # BMO / MicroSectors (3x) and other issuers
+    "FNGU", "FNGD", "BNKU", "BNKD", "NRGU", "NRGD", "GUSH", "DRIP", "OILU", "OILD",
+}
+
+# Tickers on the curated list that are outside the smart-beta mandate for a
+# reason the category prefixes do not express. Checked by name in
+# ``filter_universe`` alongside the leveraged and category screens.
+OUT_OF_MANDATE_TICKERS = {
+    "GBTC",   # Grayscale Bitcoin Trust — crypto, not an ETF in the intended sense
+    "ETHE",   # Grayscale Ethereum Trust
+    "BITO",   # ProShares Bitcoin Strategy — futures-based crypto
 }
 
 
@@ -197,7 +230,7 @@ def filter_universe(
             if is_leveraged_etf(ticker, name):
                 dropped_leveraged += 1
                 continue
-            if ticker.upper() in excluded_category:
+            if ticker.upper() in excluded_category or ticker.upper() in OUT_OF_MANDATE_TICKERS:
                 dropped_category += 1
                 continue
             filtered.append(ticker)
@@ -210,7 +243,7 @@ def filter_universe(
             if is_leveraged_etf(ticker, name):
                 dropped_leveraged += 1
                 continue
-            if ticker.upper() in excluded_category:
+            if ticker.upper() in excluded_category or ticker.upper() in OUT_OF_MANDATE_TICKERS:
                 dropped_category += 1
                 continue
             filtered.append(ticker)

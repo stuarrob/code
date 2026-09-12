@@ -70,7 +70,7 @@ class QualityFactor(BaseFactor):
 
         # Get price window for calculation
         price_window = prices.iloc[-self.lookback_period:]
-        returns = price_window.pct_change().dropna()
+        returns = self.window_returns(price_window)
 
         # Calculate component metrics
         sharpe_scores = self._calculate_sharpe(returns)
@@ -97,7 +97,7 @@ class QualityFactor(BaseFactor):
             0.30 * stability_norm
         )
 
-        return quality_score
+        return self.validate_output(quality_score)
 
     def _calculate_sharpe(self, returns: pd.DataFrame) -> pd.Series:
         """
@@ -165,7 +165,7 @@ class QualityFactor(BaseFactor):
         self.validate_data(prices)
 
         price_window = prices.iloc[-self.lookback_period:]
-        returns = price_window.pct_change().dropna()
+        returns = self.window_returns(price_window)
 
         components = pd.DataFrame({
             'sharpe': self._calculate_sharpe(returns),
@@ -200,7 +200,7 @@ class DefensiveQualityFactor(QualityFactor):
         self.validate_data(prices)
 
         price_window = prices.iloc[-self.lookback_period:]
-        returns = price_window.pct_change().dropna()
+        returns = self.window_returns(price_window)
 
         # Calculate components
         sharpe_scores = self._calculate_sharpe(returns)
@@ -224,4 +224,4 @@ class DefensiveQualityFactor(QualityFactor):
             f"over Sharpe (20%)"
         )
 
-        return quality_score
+        return self.validate_output(quality_score)

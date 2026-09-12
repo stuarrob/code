@@ -36,9 +36,17 @@ def policy():
 
 @pytest.fixture
 def synthetic_prices():
-    """500 days x 60 tickers of correlated random-walk prices."""
+    """500 days x 60 tickers of correlated random-walk prices, ending today.
+
+    The window ends on the most recent business day rather than a fixed date so
+    the frame stays FRESH as the calendar moves. ``collect_prices`` now enforces
+    a staleness gate (added 2026-09-12 after the live matrix was found 16 days
+    behind), and a fixture pinned to 2023 would trip that gate — making these
+    tests fail for a reason that has nothing to do with what they check, which
+    is cache-file priority and ticker counts.
+    """
     np.random.seed(42)
-    dates = pd.bdate_range("2023-01-01", periods=500)
+    dates = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=500)
     n = 60
     tickers = [f"ETF{i:03d}" for i in range(n)]
     drift = np.random.uniform(0.0001, 0.0006, n)
@@ -217,6 +225,10 @@ def _write_ticker_cache(cache_dir: Path, ticker: str, last_date: pd.Timestamp) -
 def test_cache_status_classifies_current_stale_missing(tmp_path):
     """cache_status buckets tickers correctly against a stale_days=1 rule."""
     today = pd.Timestamp.now().normalize()
+    # `_write_ticker_cache` lays down BUSINESS days, so on a weekend the newest
+    # bar it can write is the preceding Friday. Assert against that rather than
+    # the calendar date, or the test fails every Saturday and Sunday.
+    last_bar = pd.bdate_range(end=today, periods=1)[0]
     _write_ticker_cache(tmp_path, "SPY", today)           # current
     _write_ticker_cache(tmp_path, "QQQ", today - pd.Timedelta(days=10))  # stale
     # ZZZ_MISS deliberately not written -> missing
@@ -229,7 +241,7 @@ def test_cache_status_classifies_current_stale_missing(tmp_path):
     assert status["n_current"] == 1
     assert status["n_stale"] == 1
     assert status["n_missing"] == 1
-    assert status["latest_bar"].normalize() == today
+    assert status["latest_bar"].normalize() == last_bar
 
 
 @pytest.mark.unit
