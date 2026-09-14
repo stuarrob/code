@@ -34,15 +34,14 @@ from src.portfolio.ib_state import (
     load_nav_history,
 )
 from src.portfolio.pipeline import (
-    DEFAULT_IB_CACHE_DIR,
-    cache_status,
+    RawPriceBasisError,
+    StalePriceDataError,
     collect_prices,
     optimize_portfolio,
     portfolio_hhi,
     portfolio_volatility,
     score_factors,
 )
-import sys  # noqa: E402 — needed for the FMP-refresh subprocess in Step 2
 from src.portfolio.policy import DEFAULT_POLICY_PATH, load_policy
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
@@ -60,7 +59,14 @@ from src.portfolio.execution import (
     execute_proposal,
     retry_cancelled_market_orders,
 )
-from src.data_collection.issuer_fundamentals import load_fundamentals_series
+from src.data_collection import fmp_prices
+from src.data_collection.issuer_fundamentals import (
+    FUNDAMENTALS_MAX_AGE_DAYS,
+    FundamentalsCoverageError,
+    fundamentals_age_days,
+    load_fundamentals_series,
+    refresh_fundamentals_cache,
+)
 from src.data_collection.ticker_metadata import enrich_tickers
 
 DEFAULT_PROCESSED_DIR = Path.home() / "trade_data" / "ETFTrader" / "processed"
@@ -507,387 +513,209 @@ with tab_setup:
 
 
 with tab_collect:
-    st.header("Step 2 — load ETF price matrix")
+    st.header("Step 2 — refresh and load ETF prices")
     st.markdown(
-        f"Loads the ETF price matrix from `{DEFAULT_PROCESSED_DIR}` and "
-        f"applies the quality filter (min {policy.factor_lookbacks.momentum} "
-        f"days of history, less than 10% missing bars). The cache is kept "
-        f"current by the weekly FMP refresh cron (see "
-        f"`docs/WINDOWS_AUTOMATION.md`) — no live IB fetch needed here."
+        "Prices come from **FMP, dividend-adjusted** (total return); Interactive "
+        "Brokers supplies the account and places orders. When prices are behind "
+        "the last completed US session, or fundamentals are more than "
+        f"{FUNDAMENTALS_MAX_AGE_DAYS} days old, refresh here — loading and scoring "
+        "stay locked until the data is current. On load the quality filter keeps "
+        f"funds with at least {policy.factor_lookbacks.momentum} days of history "
+        "and under 10% missing bars."
     )
 
-    # ── Cache status (cached across reruns for 5 min) ─────────
-    @st.cache_data(ttl=300, show_spinner=False)
-    def _cached_cache_status(_cache_dir_str: str) -> dict:
-        """Wrap cache_status so consecutive reruns don't re-scan 5000
-        parquets — that scan takes ~7s and dominates the perceived load
-        time on this tab. 5-minute TTL is fine: file freshness only
-        matters relative to the daily/weekly refresh cadence."""
-        return cache_status(cache_dir=Path(_cache_dir_str))
+    @st.cache_data(ttl=3600, show_spinner=False)
+    def _universe(scope_name: str) -> list[str]:
+        return fmp_prices.universe_tickers(scope_name)
 
-    st_col_a, st_col_b = st.columns([4, 1])
-    with st_col_a:
-        st.caption("Cache status (refreshed every 5 minutes)")
-    with st_col_b:
-        if st.button("↻ Rescan", help="Force re-scan the cache now"):
-            _cached_cache_status.clear()
-            st.rerun()
+    n_curated = len(_universe(fmp_prices.SCOPE_CURATED))
+    n_full = len(_universe(fmp_prices.SCOPE_FULL))
+    full_universe = st.toggle(
+        f"Download the full ETF universe ({n_full:,} funds instead of {n_curated:,})",
+        value=False,
+        help=(
+            "Download scope only. The strategy always scores the curated list, "
+            "so this does not change the portfolio. The full universe is for "
+            "research and takes several times longer to refresh."
+        ),
+    )
+    scope = fmp_prices.SCOPE_FULL if full_universe else fmp_prices.SCOPE_CURATED
+    scope_tickers = _universe(scope)
 
-    with st.spinner("Scanning per-ticker cache… (first run ~7s, cached after)"):
-        try:
-            status = _cached_cache_status(str(DEFAULT_IB_CACHE_DIR))
-        except Exception as exc:  # noqa: BLE001
-            status = None
-            st.warning(f"Cache scan failed: {exc}")
-    if status is not None:
-        cs1, cs2, cs3, cs4 = st.columns(4)
-        cs1.metric("Universe", status["n_universe"])
-        cs2.metric("Current", status["n_current"])
-        cs3.metric("Stale", status["n_stale"])
-        cs4.metric("Missing", status["n_missing"])
-        if status["latest_bar"] is not None:
-            st.caption(
-                f"Latest cached bar across all tickers: "
-                f"**{status['latest_bar']:%Y-%m-%d}** · "
-                f"per-ticker files under `{DEFAULT_IB_CACHE_DIR}`"
-            )
+    price_status = fmp_prices.price_data_status(scope, processed_dir=DEFAULT_PROCESSED_DIR)
+    fund_age = fundamentals_age_days(scope_tickers)
+    fundamentals_fresh = fund_age is not None and fund_age <= FUNDAMENTALS_MAX_AGE_DAYS
+    data_current = price_status.is_current and fundamentals_fresh
 
-    # ── Config + optional manual refresh ─────────────────────
-    ac1, ac2 = st.columns([2, 1])
-    with ac1:
-        processed_dir = st.text_input(
-            "Processed data directory", value=str(DEFAULT_PROCESSED_DIR),
-            help="Directory containing etf_prices_{db,ib,filtered}.parquet",
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Last price bar",
+              f"{price_status.panel_end:%Y-%m-%d}" if price_status.panel_end is not None else "—")
+    m2.metric("Last completed session", f"{price_status.expected_session:%Y-%m-%d}")
+    m3.metric("Funds in panel",
+              f"{price_status.n_tickers:,}" if price_status.n_tickers else "—")
+    m4.metric("Fundamentals age", f"{fund_age:.0f} days" if fund_age is not None else "—")
+
+    if price_status.is_current:
+        st.success(f"Prices current: {price_status.reason}.")
+    else:
+        st.warning(f"Prices out of date: {price_status.reason}. Refresh before loading.")
+    if not fundamentals_fresh:
+        st.warning(
+            "Fundamentals out of date: "
+            + (f"last fetched {fund_age:.0f} days ago (limit {FUNDAMENTALS_MAX_AGE_DAYS} days)."
+               if fund_age is not None
+               else "some funds in scope have never been fetched.")
         )
-    with ac2:
-        refresh_from_fmp = st.checkbox(
-            "Refresh from FMP before load",
-            value=False,
-            help=(
-                "Runs the FMP price top-up before loading (calls "
-                "scripts/backfill_prices_fmp.py). For tickers already "
-                "backfilled, only fetches new bars since the last cached "
-                "date — a few minutes at most. Useful if you want the "
-                "latest close before running the model."
-            ),
-        )
+    for note in st.session_state.get("refresh_notes") or []:
+        st.info(note)
 
-    if st.button("Load price matrix", type="primary"):
-        # Optional FMP refresh first.
-        if refresh_from_fmp:
-            import subprocess as _sp
-            # Refresh the FULL universe (not just the loaded price matrix
-            # columns). The universe contains ~5000 tickers; the matrix
-            # only ~4100. Refreshing only the matrix would leave the other
-            # ~900 stale forever, and cache_status would keep showing
-            # them as "stale". Since no-op refreshes are near-instant
-            # (skip-already-current avoids all HTTP), the cost of doing
-            # the full universe is ~40s in the steady state.
-            refresh_tickers: list[str] = []
+    if st.button(
+        "Refresh data from FMP",
+        type="secondary" if data_current else "primary",
+        help="Updates prices for the selected scope, and fundamentals when they are stale.",
+    ):
+        notes: list[str] = []
+        with st.status(f"Refreshing prices for {len(scope_tickers):,} funds from FMP…",
+                       expanded=True) as refresh_box:
+            price_bar = st.progress(0, text="Starting…")
+
+            def _price_progress(done: int, total: int, ticker: str) -> None:
+                price_bar.progress(min(done / max(total, 1), 1.0),
+                                   text=f"{done:,} / {total:,} funds · {ticker}")
+
             try:
-                from src.data_collection.comprehensive_etf_list import (
-                    load_full_universe as _load_full_universe,
+                summary = fmp_prices.refresh_prices(
+                    scope_tickers, scope, processed_dir=DEFAULT_PROCESSED_DIR,
+                    progress_callback=_price_progress,
                 )
-                refresh_tickers, _ = _load_full_universe()
-                refresh_tickers = list(refresh_tickers)
-            except Exception:
-                refresh_tickers = []  # fall back to script-default (all parquets in cache)
-
-            n = len(refresh_tickers)
-            label_start = (
-                f"Refreshing {n} tickers from FMP (full universe, "
-                f"increment-only — ~30-60 seconds if cache is close "
-                f"to current)…"
-                if n else
-                "Refreshing price cache from FMP…"
+            except fmp_prices.FmpPriceError as exc:
+                refresh_box.update(label=f"Price refresh failed: {exc}", state="error")
+                st.stop()
+            counts = ", ".join(f"{k} {v:,}" for k, v in sorted(summary.counts.items()))
+            refresh_box.update(
+                label=(f"Prices refreshed in {summary.elapsed_sec:.0f}s — "
+                       f"{summary.n_panel_tickers:,} funds through "
+                       f"{summary.panel_end:%Y-%m-%d} ({counts})."),
+                state="complete", expanded=False,
             )
-            with st.status(label_start, expanded=True) as status_box:
-                script_path = str(
-                    Path(__file__).resolve().parent
-                    / "scripts" / "backfill_prices_fmp.py"
-                )
-                # 10 workers, 0.1s delay; per-ticker script skips
-                # instantly (no HTTP call, no delay) when cache is
-                # current, so this is fast in the steady state.
-                cmd = [sys.executable, "-u", script_path,  # -u = unbuffered stdout
-                       "--workers", "10", "--delay", "0.1"]
-                if refresh_tickers:
-                    cmd += ["--tickers"] + refresh_tickers
-
-                # Live progress: stream the subprocess stdout and parse
-                # the backfill script's periodic "NNNN/MMMM elapsed Xs"
-                # lines to update a Streamlit progress bar. Without this
-                # the operator sees a spinning label and no idea if
-                # anything is happening.
-                import re as _re
-                _progress_re = _re.compile(
-                    r"^\s*(\d+)\s*/\s*(\d+)\s+elapsed\s+([\d\.]+)s\s+ETA\s+([\d\.]+)s"
-                )
-                progress_bar = st.progress(0, text="Starting FMP refresh…")
-                tail_placeholder = st.empty()
-                tail_lines: list[str] = []
-                last_pct = 0
+        notes.append(f"Last price refresh: {summary.n_requested:,} funds in "
+                     f"{summary.elapsed_sec:.0f}s ({counts}).")
+        if summary.failed:
+            notes.append(
+                f"FMP returned no data for {len(summary.failed):,} funds; they keep any "
+                f"cached history, and the staleness guard drops those that stopped "
+                f"printing: {', '.join(summary.failed[:20])}"
+                f"{' …' if len(summary.failed) > 20 else ''}"
+            )
+        if not fundamentals_fresh:
+            with st.status(f"Refreshing fundamentals for {len(scope_tickers):,} funds from FMP…",
+                           expanded=True) as fund_box:
                 try:
-                    proc = _sp.Popen(
-                        cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT,
-                        text=True, bufsize=1,
-                    )
-                    for raw_line in iter(proc.stdout.readline, ""):
-                        line = raw_line.rstrip()
-                        if not line:
-                            continue
-                        tail_lines.append(line)
-                        if len(tail_lines) > 8:
-                            tail_lines = tail_lines[-8:]
-                        m = _progress_re.match(line)
-                        if m:
-                            done = int(m.group(1))
-                            total = int(m.group(2))
-                            elapsed = float(m.group(3))
-                            eta = float(m.group(4))
-                            pct = int(min(99, done * 100 // max(total, 1)))
-                            if pct != last_pct:
-                                last_pct = pct
-                                progress_bar.progress(
-                                    pct,
-                                    text=(
-                                        f"{done:,} / {total:,} tickers "
-                                        f"· elapsed {elapsed:.0f}s "
-                                        f"· ETA {eta:.0f}s"
-                                    ),
-                                )
-                        # Show the rolling tail so the operator can see
-                        # per-ticker actions coming through.
-                        tail_placeholder.code(
-                            "\n".join(tail_lines), language="text",
-                        )
-                    proc.wait()
-
-                    if proc.returncode == 0:
-                        progress_bar.progress(100, text="Complete")
-                        status_box.update(
-                            label="FMP refresh complete.",
-                            state="complete", expanded=False,
-                        )
-                        # CRITICAL follow-through (2026-08-28 fix): the
-                        # refresh only updates the per-ticker cache; the
-                        # pipeline reads the processed wide matrix. If we
-                        # don't rebuild it here, the model scores and
-                        # prices on whatever the last nightly cron left
-                        # behind (was 6 weeks stale on 2026-08-28).
-                        from src.portfolio.pipeline import (
-                            rebuild_price_matrix,
-                        )
-                        with st.status(
-                            "Rebuilding price matrix from per-ticker "
-                            "cache (~30 s)…", expanded=True,
-                        ) as rb_box:
-                            rb_prog = st.progress(0, text="Reading cache…")
-
-                            def _rb_cb(done: int, total: int) -> None:
-                                rb_prog.progress(
-                                    min(done / max(total, 1), 1.0),
-                                    text=f"{done:,} / {total:,} tickers",
-                                )
-
-                            try:
-                                rb = rebuild_price_matrix(
-                                    progress_callback=_rb_cb,
-                                )
-                                rb_box.update(
-                                    label=(
-                                        f"Matrix rebuilt — "
-                                        f"{rb['n_tickers']:,} tickers "
-                                        f"through {rb['end']:%Y-%m-%d}."
-                                    ),
-                                    state="complete", expanded=False,
-                                )
-                            except Exception as rb_exc:  # noqa: BLE001
-                                rb_box.update(
-                                    label=f"Matrix rebuild failed: {rb_exc}",
-                                    state="error",
-                                )
-                                st.stop()
-                    else:
-                        progress_bar.progress(100, text="Errored")
-                        status_box.update(
-                            label=f"FMP refresh returned {proc.returncode}",
-                            state="error",
-                        )
-                        st.stop()
-                except Exception as exc:  # noqa: BLE001
-                    status_box.update(
-                        label=f"FMP refresh failed: {exc}",
-                        state="error",
-                    )
+                    report = refresh_fundamentals_cache(scope_tickers)
+                except FundamentalsCoverageError as exc:
+                    fund_box.update(label=f"Fundamentals refresh refused: {exc}", state="error")
                     st.stop()
+                fund_box.update(
+                    label=(f"Fundamentals refreshed — {report['any_field']:,} of "
+                           f"{report['total']:,} funds have data."),
+                    state="complete", expanded=False,
+                )
+            notes.append(f"Fundamentals refreshed: {report['any_field']:,} of "
+                         f"{report['total']:,} funds have data.")
+        for key in ("price_load", "scoring", "target_weights", "opt_diagnostics",
+                    "proposed_trades", "explanation"):
+            st.session_state[key] = None
+        st.session_state["refresh_notes"] = notes
+        st.rerun()
 
-        # Step-by-step progress with a visible status box + progress bar.
-        # The underlying work is fast (<1s) but we surface each phase so
-        # the operator can see something is happening — no silent spinner.
+    if st.button(
+        "Load price matrix",
+        type="primary" if data_current else "secondary",
+        disabled=not data_current,
+        help="Locked until prices and fundamentals are current — refresh first.",
+    ):
         import time as _time
         with st.status("Loading price matrix…", expanded=True) as load_status:
             _prog = st.progress(0, text="Preparing…")
             try:
-                _prog.progress(15, text="Locating processed parquet…")
                 _t0 = _time.perf_counter()
-                _prog.progress(35, text="Reading parquet from disk…")
-                # Do the actual work
-                load = collect_prices(policy, processed_dir=Path(processed_dir))
+                _prog.progress(35, text="Reading the adjusted price panel…")
+                load = collect_prices(policy, processed_dir=DEFAULT_PROCESSED_DIR)
                 _elapsed = _time.perf_counter() - _t0
-                _prog.progress(70, text=f"Applied quality filter · {load.n_tickers} tickers survived")
+                _prog.progress(70, text=f"Applied quality filter · {load.n_tickers} funds survived")
                 st.session_state["price_load"] = load
-                # Invalidate downstream artefacts.
                 for k in ("scoring", "target_weights", "opt_diagnostics",
                           "proposed_trades", "explanation"):
                     st.session_state[k] = None
                 _prog.progress(100, text=f"Loaded in {_elapsed:.2f}s")
                 load_status.update(
                     label=(
-                        f"Loaded `{load.source}` — {load.n_tickers} tickers, "
+                        f"Loaded `{load.source}` — {load.n_tickers} funds, "
                         f"{load.start_date:%Y-%m-%d} → {load.end_date:%Y-%m-%d} "
                         f"({_elapsed:.2f}s)"
                     ),
                     state="complete", expanded=False,
                 )
-            except (FileNotFoundError, ValueError) as exc:
+            except (FileNotFoundError, ValueError, StalePriceDataError, RawPriceBasisError) as exc:
                 st.session_state["price_load"] = None
                 _prog.progress(100, text="Failed")
-                load_status.update(
-                    label=f"Load failed: {exc}",
-                    state="error", expanded=True,
-                )
+                load_status.update(label=f"Load failed: {exc}", state="error", expanded=True)
 
     load = st.session_state.get("price_load")
     if load is not None:
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Tickers", load.n_tickers)
+        c1.metric("Funds", load.n_tickers)
         c2.metric("Trading days", len(load.prices))
         c3.metric("Start", f"{load.start_date:%Y-%m-%d}")
         c4.metric("End", f"{load.end_date:%Y-%m-%d}")
-        # Both tz-naive; end_date comes from the parquet index (also tz-naive).
-        age_days = (pd.Timestamp.now().normalize() - load.end_date.normalize()).days
-        if age_days > 3:
-            st.warning(
-                f"Latest bar in loaded matrix is {age_days} days old — tick "
-                f"*Refresh from FMP before load* and re-run if you need current data."
-            )
 
-        # ────────────────────────────────────────────────────────
-        # "Why do I have N tickers?" — funnel explanation.
-        # Operator asks this every time the number looks smaller
-        # than the universe. Show the drop-off explicitly.
-        # ────────────────────────────────────────────────────────
-        with st.expander(
-                f"Why {load.n_tickers} tickers, not more? · click to see the funnel",
-                expanded=False):
-            # Compute the funnel dynamically from cache + loaded matrix
-            n_universe = status["n_universe"] if status else None
-            n_cached = None
-            n_matrix = None
-            n_after_5y = len(load.prices)  # trading days, not tickers
-            try:
-                _matrix = pd.read_parquet(
-                    Path(processed_dir) / "etf_prices_ib.parquet",
-                    columns=None,
-                )
-                n_matrix = _matrix.shape[1]
-                n_cached = (n_universe - status["n_missing"]
-                            if status else None)
-            except Exception:
-                pass
-
-            n_final = load.n_tickers
-            st.markdown("**Tick-by-tick funnel from universe to loaded matrix:**")
-
-            funnel_rows = []
-            if n_universe:
-                funnel_rows.append(
-                    ("1. Full universe (curated ETF list)",
-                     n_universe, "—",
-                     "Baseline: every ticker we track"))
-                if n_cached is not None:
-                    lost = n_universe - n_cached
-                    funnel_rows.append(
-                        ("2. Have a cache file",
-                         n_cached, f"-{lost}",
-                         f"{lost} tickers missing a parquet — new listings "
-                         "not yet fetched, or FMP returned nothing"))
-            if n_matrix is not None:
-                if n_cached is not None:
-                    lost = n_cached - n_matrix
-                    funnel_rows.append(
-                        ("3. In the loaded wide matrix",
-                         n_matrix, f"-{lost}",
-                         f"{lost} tickers cached but not in etf_prices_ib.parquet "
-                         "(matrix is compiled periodically; new cache entries "
-                         "may not be in the current matrix)"))
+        with st.expander(f"Why {load.n_tickers} funds, not more? · click to see the funnel",
+                         expanded=False):
             n_stale = len(getattr(load, "excluded_stale", {}) or {})
-            n_after_quality = n_final + n_stale
-            if n_matrix is not None and n_after_quality < n_matrix:
-                lost = n_matrix - n_after_quality
-                funnel_rows.append(
-                    (f"4. Passed quality filter",
-                     n_after_quality, f"-{lost}",
-                     f"{lost} tickers dropped: <{policy.factor_lookbacks.momentum} days "
-                     f"of history OR >10% missing bars in 5-year window "
-                     f"(e.g. thin-trading, launched recently, holiday gaps)"))
+            n_after_quality = load.n_tickers + n_stale
+            n_panel = price_status.n_tickers
+            funnel_rows = [(
+                "1. Download scope", f"{len(scope_tickers):,}", "",
+                "Curated list" if scope == fmp_prices.SCOPE_CURATED
+                else "Full ETF universe (NASDAQ ETF list plus the curated list)",
+            )]
+            if n_panel is not None:
+                funnel_rows.append((
+                    "2. In the FMP price panel", f"{n_panel:,}",
+                    f"{n_panel - len(scope_tickers):+,}",
+                    "Funds FMP has dividend-adjusted history for (the panel may hold a "
+                    "wider scope from an earlier full-universe refresh).",
+                ))
+                funnel_rows.append((
+                    "3. Passed quality filter", f"{n_after_quality:,}",
+                    f"{n_after_quality - n_panel:+,}",
+                    f"Fewer than {policy.factor_lookbacks.momentum} days of history, or "
+                    f"10% or more missing bars, in the 5-year window.",
+                ))
             if n_stale:
-                funnel_rows.append(
-                    ("4b. Passed staleness screen",
-                     n_final, f"-{n_stale}",
-                     f"{n_stale} funds have enough history but stopped printing "
-                     f"(no bar in the last 7 days) — forward-filling them would "
-                     f"read as near-zero volatility and promote them on the "
-                     f"low-vol factor. Dropped: "
-                     f"{', '.join(sorted(load.excluded_stale)[:10])}"
-                     f"{' …' if n_stale > 10 else ''}"))
-            funnel_rows.append(
-                (f"5. **Ready for scoring** (this tab's output)",
-                 n_final, "",
-                 "This is the number used by the optimiser in Step 3"))
-            funnel_rows.append(
-                ("6. After leveraged/inverse filter (in Step 3)",
-                 "≈ N-100", "",
-                 "The optimiser removes leveraged / inverse ETFs before "
-                 "scoring — a 3× Direxion fund would otherwise dominate "
-                 "the momentum quintile. Handled in Step 3, not here."))
-
-            funnel_df = pd.DataFrame(
-                funnel_rows,
-                columns=["Stage", "Tickers", "Δ", "Reason"],
-            )
+                funnel_rows.append((
+                    "3b. Passed staleness screen", f"{load.n_tickers:,}", f"-{n_stale:,}",
+                    f"Stopped printing (no bar in the last 7 days); forward-filling them "
+                    f"would read as near-zero volatility. Dropped: "
+                    f"{', '.join(sorted(load.excluded_stale)[:10])}"
+                    f"{' …' if n_stale > 10 else ''}",
+                ))
+            funnel_rows.append((
+                "4. Ready for Step 3", f"{load.n_tickers:,}", "",
+                "Step 3 then keeps the curated list only and drops leveraged, inverse "
+                "and unhealthy series before scoring.",
+            ))
             st.dataframe(
-                funnel_df, hide_index=True, use_container_width=True,
+                pd.DataFrame(funnel_rows, columns=["Stage", "Funds", "Change", "Reason"]),
+                hide_index=True, use_container_width=True,
                 column_config={
                     "Stage": st.column_config.TextColumn(width="medium"),
-                    "Tickers": st.column_config.TextColumn(width="small"),
-                    "Δ": st.column_config.TextColumn(width="small"),
+                    "Funds": st.column_config.TextColumn(width="small"),
+                    "Change": st.column_config.TextColumn(width="small"),
                     "Reason": st.column_config.TextColumn(width="large"),
                 },
             )
-            st.markdown(
-                f"**Bottom line:** you have **{n_final:,} tickers** with clean "
-                f"history for the optimiser. That is correct — the ~50 % drop "
-                f"from the universe is dominated by ETFs with insufficient "
-                f"5-year history (many launched post-2022) and by data-quality "
-                f"gaps FMP can't repair. Widening the filter to `max_missing "
-                f"= 20 %` would recover ~150 more tickers (mostly low-quality); "
-                f"the current threshold prioritises signal quality over "
-                f"universe breadth."
-            )
-
-            if status and status.get("n_stale", 0) > 0:
-                st.markdown("---")
-                st.markdown(
-                    f"**Cache status pane shows {status['n_stale']:,} "
-                    f"stale files.** Most of these are ETFs FMP no longer "
-                    f"tracks (delisted, symbol-changed, or below their "
-                    f"coverage tier). A refresh cannot fix them and they "
-                    f"do not affect the loaded matrix — they are already "
-                    f"excluded by the missing-data filter."
-                )
-        with st.expander("Latest prices (last 5 rows, first 10 tickers)"):
+        with st.expander("Latest prices (last 5 rows, first 10 funds)"):
             st.dataframe(load.prices.iloc[-5:, :10])
 
 

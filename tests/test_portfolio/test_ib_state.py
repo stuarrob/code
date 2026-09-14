@@ -1,6 +1,6 @@
 """Unit tests for src.portfolio.ib_state.
 
-Per CLAUDE.md, tests must never touch a live IB Gateway — ``ib_insync``
+Per .claude/rules/testing.md, tests must never touch a live IB Gateway — ``ib_insync``
 is mocked at the module boundary so the deterministic behaviour of the
 snapshot extraction, TRAIL detection, and NAV history append can be
 pinned end-to-end.

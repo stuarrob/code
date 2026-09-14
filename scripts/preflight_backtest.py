@@ -1,9 +1,9 @@
 """Pre-flight gates that a backtest must pass before its results are reported.
 
 Each gate corresponds to a failure that reached the operator on 2026-09-12
-without anyone noticing at the point of reporting (see CLAUDE.md, "No result is
-reported until it has passed pre-flight"). Exit code is non-zero if any gate
-fails. Print the full report into the result you are about to quote.
+without anyone noticing at the point of reporting (see the project CLAUDE.md,
+"Pre-flight — the six gates"). Exit code is non-zero if any gate fails. Print
+the full report into the result you are about to quote.
 
 Usage
 -----
@@ -21,6 +21,9 @@ Gates
                            by realised beta where a 1x cousin is available)
   G4  cache freshness      the scores cache's rebalance dates match what the panel
                            implies (needs --scores)
+
+G5 (reproduction) and G6 (provenance) are procedural. They are not automated
+here, and a PASS below does not cover them.
 """
 
 from __future__ import annotations
@@ -33,7 +36,6 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from src.data_collection.etf_filters import is_leveraged_etf  # noqa: E402
 
@@ -54,10 +56,34 @@ KNOWN_LEVERAGED = {"UBR", "ROM", "QLD", "UWM", "UGL", "UBT", "UST", "SSO", "DDM"
                    "GBTC"}   # GBTC is not leveraged but is crypto, outside the mandate
 
 
-def _load_scores(path: Path):
-    from factor_weight_diagnostic import _rebalance_dates, _unpack_cache  # noqa: WPS433
+def _rebalance_dates(prices: pd.DataFrame, freq: str, warmup_days: int) -> pd.DatetimeIndex:
+    """Month-end rebalance dates the panel implies, snapped to trading days.
+
+    Must match the schedule the scores cache was built on, so G4 can tell a
+    stale cache from a fresh one.
+
+    Args:
+        prices: wide close panel, dates as index.
+        freq: pandas offset alias for the schedule ("ME" = month end).
+        warmup_days: trading days of history required before the first date.
+
+    Returns:
+        Unique rebalance dates, each the last trading day on or before the
+        scheduled date.
+    """
+    first_scorable = prices.index[0] + pd.Timedelta(days=int(warmup_days * 1.5))
+    schedule = pd.date_range(first_scorable, prices.index[-1], freq=freq)
+    return pd.DatetimeIndex(
+        [prices.index[prices.index.searchsorted(d, side="left") - 1]
+         for d in schedule if d > prices.index[0]]
+    ).unique()
+
+
+def _load_scores(path: Path) -> tuple[pd.DataFrame, pd.DatetimeIndex]:
+    """Read a tidy scores cache (index date, ticker, factor) and its rebalance dates."""
     raw = pd.read_parquet(path)
-    return raw, _unpack_cache(raw), _rebalance_dates
+    dates = pd.DatetimeIndex(sorted(raw.index.get_level_values("date").unique()))
+    return raw, dates
 
 
 def gate_factor_coverage(raw: pd.DataFrame) -> tuple[bool, str]:
@@ -122,9 +148,9 @@ def gate_universe_hygiene(px: pd.DataFrame, exclusions: set[str]) -> tuple[bool,
     return not bad, "\n".join(lines)
 
 
-def gate_cache_freshness(scores, raw: pd.DataFrame, px: pd.DataFrame, rebal_fn) -> tuple[bool, str]:
-    cached = pd.DatetimeIndex(sorted(scores.rebalance_dates))
-    expected = rebal_fn(px, "ME", 252)
+def gate_cache_freshness(cached_dates: pd.DatetimeIndex, px: pd.DataFrame) -> tuple[bool, str]:
+    cached = pd.DatetimeIndex(sorted(cached_dates))
+    expected = _rebalance_dates(px, "ME", 252)
     same = len(cached) == len(expected) and cached.equals(pd.DatetimeIndex(expected))
     msg = (f"    cache has {len(cached)} rebalance dates {cached.min().date()}->{cached.max().date()}; "
            f"panel implies {len(expected)} {expected.min().date()}->{expected.max().date()}  "
@@ -161,11 +187,11 @@ def main() -> int:
     results.append(ok3)
 
     if args.scores is not None:
-        raw, scores, rebal_fn = _load_scores(args.scores)
+        raw, cached_dates = _load_scores(args.scores)
         ok1, m1 = gate_factor_coverage(raw)
         print(f"G1 factor coverage:\n{m1}")
         results.append(ok1)
-        ok4, m4 = gate_cache_freshness(scores, raw, px_run, rebal_fn)
+        ok4, m4 = gate_cache_freshness(cached_dates, px_run)
         print(f"G4 cache freshness:\n{m4}")
         results.append(ok4)
     else:

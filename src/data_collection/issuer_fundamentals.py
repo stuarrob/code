@@ -495,6 +495,102 @@ def save_cache(df: pd.DataFrame, path: Path = DEFAULT_CACHE_PATH) -> None:
     logger.info(f"fundamentals: wrote {len(df)} rows to {path}")
 
 
+# Oldest the fundamentals may be before the app requires a refresh. Dividend
+# yields are trailing twelve-month figures that move with each distribution, and
+# most payers in the universe distribute monthly or quarterly, so a cache older
+# than about a month is at least one monthly payment behind.
+FUNDAMENTALS_MAX_AGE_DAYS = 35
+
+# Coverage threshold — refuse to overwrite the cache below this. A partial
+# refresh that trashes the value factor for half the universe is worse than a
+# stale cache. Set to 20% for the yield-only value factor: ~28% of the
+# 792-ticker universe paid a dividend on the 2026-07 refresh, so coverage
+# materially below that means FMP is rate-limiting or the key is failing.
+MIN_COVERAGE_FRAC = 0.20
+
+
+class FundamentalsCoverageError(RuntimeError):
+    """Raised when a refresh returns too little coverage to replace the cache.
+
+    Deliberately fatal: writing a mostly-empty fetch would silently drop the
+    value factor for most of the universe.
+    """
+
+
+def fundamentals_age_days(
+    tickers: list[str],
+    path: Path = DEFAULT_CACHE_PATH,
+    now: Optional[pd.Timestamp] = None,
+) -> Optional[float]:
+    """Age in days of the oldest fetch among ``tickers``.
+
+    Args:
+        tickers: funds whose fundamentals the strategy needs.
+        path: fundamentals cache.
+        now: evaluation time (UTC-comparable), for tests.
+
+    Returns:
+        Days since the oldest ``fetched_at`` among those funds, or None when
+        there is no cache or any of them has never been fetched.
+    """
+    df = load_cache(path)
+    if df is None or df.empty or "fetched_at" not in df.columns:
+        return None
+    wanted = set(tickers)
+    rows = df[df["ticker"].isin(wanted)]
+    if rows["ticker"].nunique() < len(wanted):
+        return None
+    fetched = pd.to_datetime(rows["fetched_at"], utc=True, errors="coerce")
+    if fetched.isna().any():
+        return None
+    now_utc = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now).tz_convert("UTC")
+    return float((now_utc - fetched.min()).total_seconds() / 86400.0)
+
+
+def refresh_fundamentals_cache(
+    tickers: list[str],
+    path: Path = DEFAULT_CACHE_PATH,
+    max_workers: int = 5,
+    router: Optional["FundamentalsRouter"] = None,
+) -> dict:
+    """Fetch fundamentals for ``tickers`` from FMP and merge them into the cache.
+
+    Rows for other tickers are kept with their own ``fetched_at``, so refreshing
+    the curated list never makes a full-universe row look newer than it is.
+
+    Args:
+        tickers: funds to refresh.
+        path: fundamentals cache.
+        max_workers: parallel requests.
+        router: fetcher, injectable for tests.
+
+    Returns:
+        :func:`coverage_report` of the fresh fetch.
+
+    Raises:
+        FundamentalsCoverageError: if coverage is below ``MIN_COVERAGE_FRAC``;
+            the cache is left untouched.
+    """
+    router = router or FundamentalsRouter()
+    fresh = router.fetch_many(sorted(set(tickers)), parallel=True, max_workers=max_workers)
+    report = coverage_report(fresh)
+    if report["any_field_pct"] < MIN_COVERAGE_FRAC:
+        raise FundamentalsCoverageError(
+            f"coverage {report['any_field_pct']:.1%} is below {MIN_COVERAGE_FRAC:.0%}; the "
+            f"cache was not overwritten. FMP may be rate-limiting or the key failing."
+        )
+    fresh = fresh.copy()
+    fresh["fetched_at"] = datetime.utcnow().isoformat()
+    existing = load_cache(path)
+    if existing is not None and not existing.empty:
+        kept = existing[~existing["ticker"].isin(fresh["ticker"])]
+        fresh = pd.concat([kept, fresh], ignore_index=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh.to_parquet(path, index=False)
+    logger.info(f"fundamentals: refreshed {report['total']} tickers, cache now {len(fresh)} rows")
+    return report
+
+
 def coverage_report(df: pd.DataFrame) -> dict:
     """Summarise coverage of a fundamentals frame.
 

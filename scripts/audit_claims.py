@@ -2,8 +2,8 @@
 
 Every defect found on 2026-09-12 was the same species: a name, a config field, a
 guard or a docstring stated something, and nothing anywhere checked it. The code
-read as finished work and was actively misleading. See the section "The failure
-mode this repo actually has" in CLAUDE.md.
+read as finished work and was actively misleading. See the section "Claims must be
+checkable" in ~/.claude/CLAUDE.md.
 
 A rule in a markdown file is a promise. This script is a check. It looks for the
 defect classes that can be found mechanically:
@@ -15,13 +15,17 @@ defect classes that can be found mechanically:
      nobody has watched fire is a guard that may be unreachable, which is what
      happened to the per-ticker staleness check: it sat after a ``.ffill()``
      that erased the evidence and could never trigger.
-  C. **Undeclared price basis** — a panel on disk carrying moves no real fund
-     makes. Unadjusted splits put VGT at -87% in a single session and nothing
-     noticed for five months.
-  D. **Orphan artefacts and unreachable modules** — figures no document
-     includes, data nothing names, and code in ``src/`` that ``app.py`` cannot
-     reach and no test covers. Enforces the first principle that the repo is
-     the trading system and its proof.
+  C. **Unguarded price basis** — a panel the live loader can pick that carries
+     moves no real fund makes, and that the live defences would let through.
+     Unadjusted splits put VGT at -87% in a single session and nothing noticed
+     for five months. The check drives the loader's basis guard and the hygiene
+     screen on the real panels, so it proves the defences fire.
+  D. **Orphan artefacts and unreachable code** — figures no document includes,
+     data nothing names, modules that neither ``app.py`` nor a tool in
+     ``scripts/`` can reach, and tests that exercise only such modules.
+     Enforces the four tests in the project CLAUDE.md.
+  E. **Tracked binaries** — a PDF, image, panel or other non-text file in git.
+     The repo holds source text only; outputs are built locally.
 
 Exit status is 1 if anything is flagged, so this can gate a commit.
 
@@ -35,6 +39,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
+import logging
 import re
 import subprocess
 import sys
@@ -44,14 +50,36 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 TESTS = REPO / "tests"
+SCRIPTS = REPO / "scripts"
+
+sys.path.insert(0, str(REPO))
 
 # Files that legitimately only *define* or *serialise* policy fields, so a
 # mention inside them is not evidence that anything consumes the field.
 _POLICY_DEFINITION_FILES = {"policy.py"}
 
-# A real ETF's worst honest session is about -20% (March 2020). Anything past
-# this in a stored panel is a split or a broken series, not the market.
-_IMPOSSIBLE_MOVE = 0.50
+# Strategy ideas the operator keeps but does not run (decision 2026-09-15): the
+# FX options sleeve with its data collectors, and the leveraged sleeve. Exempt
+# from the reachability check; they are not part of the live system.
+_PARKED_IDEAS = (
+    "src/fx_options/",
+    "src/leveraged/",
+    "src/data_collection/fx_",
+    "src/data_collection/databento_fx_collector.py",
+)
+
+# Non-text or data files that never belong in git, whatever git's own text
+# detection says about them (a CSV is text, but it is output, not source).
+_BINARY_SUFFIXES = frozenset({
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".parquet", ".feather", ".pkl",
+    ".pickle", ".npy", ".npz", ".h5", ".hdf5", ".xlsx", ".xls", ".zip", ".gz",
+    ".db", ".sqlite", ".csv", ".ipynb",
+})
+
+# Binaries kept in git on purpose (operator decision 2026-09-15): the compiled
+# strategy documents, so they can be read straight from the repo. Mirrors the
+# ``!docs/*.pdf`` exception in .gitignore.
+_TRACKED_BINARY_EXCEPTIONS = ("docs/*.pdf",)
 
 
 @dataclass
@@ -71,11 +99,12 @@ class Report:
     untested_guards: list[Finding] = field(default_factory=list)
     bad_panels: list[Finding] = field(default_factory=list)
     orphans: list[Finding] = field(default_factory=list)
+    binaries: list[Finding] = field(default_factory=list)
 
     @property
     def total(self) -> int:
         return (len(self.decorative) + len(self.untested_guards)
-                + len(self.bad_panels) + len(self.orphans))
+                + len(self.bad_panels) + len(self.orphans) + len(self.binaries))
 
 
 def _grep_count(term: str, root: Path, exclude_names: set[str]) -> int:
@@ -184,81 +213,68 @@ def check_untested_guards(report: Report) -> None:
 
 
 def check_price_panels(report: Report) -> None:
-    """Flag stored close panels containing moves no ordinary fund makes.
+    """Flag impossible moves that the live price defences would let through.
 
-    Precision matters more than recall here. A noisy audit gets ignored, and an
-    ignored audit is the failure mode this script exists to prevent, so the
-    check only looks where an impossible move is unambiguous:
+    Two defences stand between a stored panel and the factor scores. The
+    loader's basis guard (``pipeline._assert_total_return_basis``) refuses a
+    panel that looks raw; the hygiene screen
+    (``series_hygiene.flag_unhealthy_series``, as ``score_factors`` calls it)
+    drops individual series carrying an unadjusted split. This check drives
+    both on every panel the loader can pick, rather than re-deriving them, so a
+    clean result proves the defences fire on the real data.
 
-    - **close panels only.** Dollar volume routinely doubles day to day, and
-      intraday high/low series gap legitimately.
-    - **ordinary funds only.** A 3x homebuilder fund really did fall more than
-      half on 2020-03-16, and a volatility product really can double, so
-      leveraged, inverse and volatility tickers are excluded by name.
-
-    What is left is a fund that should never move this far. Every such move is
-    an unadjusted split or a splice.
+    A panel the guard refuses cannot be scored, so it is safe by construction.
+    A panel the guard accepts is flagged only for moves the hygiene screen
+    misses — those are the ones the live path would score.
     """
     try:
         import pandas as pd
-    except ModuleNotFoundError:
-        return
-    try:
+
         from src.data_collection.etf_filters import is_leveraged_etf
-    except ModuleNotFoundError:
-        def is_leveraged_etf(_t: str) -> bool:  # type: ignore[misc]
-            return False
-
-    processed = Path.home() / "trade_data" / "ETFTrader" / "processed"
-    if not processed.exists():
+        from src.data_collection.series_hygiene import flag_unhealthy_series
+        from src.portfolio import pipeline
+    except ModuleNotFoundError as exc:
+        report.bad_panels.append(Finding(
+            kind="unguarded-basis",
+            subject="imports",
+            detail=f"cannot import the live price defences ({exc}) — the check did not run",
+        ))
         return
 
-    # Not close-price panels: volume, intraday extremes, and non-price caches.
-    skip_file = re.compile(
-        r"dollarvol|volume|adjlow|adjhigh|_ohlc|dividend_history|fundamentals"
-        r"|profiles|names|factor_scores|nav_|rf_daily|vix_|gspc_ohlc",
-        re.IGNORECASE,
-    )
-    # Products that legitimately make huge moves.
-    wild = re.compile(r"^(VIX|VXX|VIXY|UVXY|SVXY|VXZ|ZIV|TVIX)", re.IGNORECASE)
-
-    for path in sorted(processed.glob("*.parquet")):
-        if skip_file.search(path.name):
+    for name in pipeline._PROCESSED_FILENAMES:
+        path = pipeline.DEFAULT_PROCESSED_DIR / name
+        if not path.exists():
             continue
+        prices = pd.read_parquet(path)
         try:
-            px = pd.read_parquet(path)
-        except Exception:  # noqa: BLE001
-            continue
-        num = px.select_dtypes("number")
-        if num.empty or num.shape[1] < 5:
-            continue
+            pipeline._assert_total_return_basis(prices, source=name)
+        except pipeline.RawPriceBasisError:
+            continue  # refused on load: the live path can never score it
+        # The screen logs every flagged ticker; the audit reports only misses.
+        logging.disable(logging.WARNING)
+        try:
+            caught = set(flag_unhealthy_series(prices, drop_stale=True))
+        finally:
+            logging.disable(logging.NOTSET)
         ordinary = [
-            c for c in num.columns
-            if isinstance(c, str)
-            and c.lower() not in {"open", "high", "low", "close", "volume"}
-            and not is_leveraged_etf(c)
-            and not wild.match(c)
+            c for c in prices.columns
+            if isinstance(c, str) and not is_leveraged_etf(c)
         ]
-        if not ordinary:
-            continue
-        rets = num[ordinary].pct_change()
-        bad = rets.abs() > _IMPOSSIBLE_MOVE
-        hit_cols = sorted(bad.columns[bad.any()])
-        if not hit_cols:
-            continue
-        worst_date = rets.abs().max(axis=1).idxmax()
-        report.bad_panels.append(Finding(
-            kind="undeclared-basis",
-            subject=path.name,
-            detail=(
-                f"{len(hit_cols)} of {len(ordinary)} ordinary funds move more than "
-                f"{_IMPOSSIBLE_MOVE:.0%} in one session (worst "
-                f"{pd.Timestamp(worst_date).date()}): "
-                f"{', '.join(hit_cols[:10])}"
-                f"{' ...' if len(hit_cols) > 10 else ''}. Unadjusted splits, or a "
-                f"raw panel used where total-return was intended"
-            ),
-        ))
+        moves = prices[ordinary].pct_change(fill_method=None).abs() \
+            > pipeline._IMPOSSIBLE_DAILY_MOVE
+        uncaught = sorted(set(moves.columns[moves.any()]) - caught)
+        if uncaught:
+            report.bad_panels.append(Finding(
+                kind="unguarded-basis",
+                subject=name,
+                detail=(
+                    f"{len(uncaught)} ordinary funds move more than "
+                    f"{pipeline._IMPOSSIBLE_DAILY_MOVE:.0%} in one session and pass "
+                    f"both the loader's basis guard and the hygiene screen: "
+                    f"{', '.join(uncaught[:10])}{' ...' if len(uncaught) > 10 else ''}. "
+                    f"The live path would score them"
+                ),
+            ))
 
 
 def check_orphan_artefacts(report: Report) -> None:
@@ -271,14 +287,9 @@ def check_orphan_artefacts(report: Report) -> None:
     survived — it was simply never cleaned up, and it made the project look
     busier than the results justified.
 
-    Two things are deliberately NOT flagged:
-
-    - **Figure scripts whose chart was removed.** They are the provenance for
-      numbers still quoted in the documents. Deleting a script because its chart
-      went would leave a figure-free number nobody can reproduce, which is the
-      defect this repo is trying to stop, not a tidy-up.
-    - **Panels a document's numbers came from.** Same reason: pre-flight gate 5
-      requires a result be reproducible from scratch.
+    Research scripts, and the panels behind numbers quoted in a document, live
+    outside the repo and outside ``processed/`` (in the research workspace
+    under ``~/trade_data/ETFTrader/research/``), so nothing here flags them.
     """
     docs = Path(REPO / "docs")
     img = docs / "img"
@@ -301,14 +312,15 @@ def check_orphan_artefacts(report: Report) -> None:
                            "reference it",
                 ))
 
-    # Price panels and caches nothing mentions.
+    # Price panels and caches nothing mentions. This script is excluded from
+    # the haystack: naming a file in a skip list is not a use of it.
     processed = Path.home() / "trade_data" / "ETFTrader" / "processed"
     if not processed.exists():
         return
     haystack = []
     for pattern in ("**/*.py", "**/*.tex", "**/*.md"):
         for path in REPO.glob(pattern):
-            if ".git" in path.parts or "node_modules" in path.parts:
+            if ".git" in path.parts or path.resolve() == Path(__file__).resolve():
                 continue
             try:
                 haystack.append(path.read_text(encoding="utf-8", errors="ignore"))
@@ -326,106 +338,151 @@ def check_orphan_artefacts(report: Report) -> None:
             ))
 
 
-def check_reachability(report: Report) -> None:
-    """Flag modules in ``src/`` that the live app cannot reach.
+def _module_imports(path: Path) -> set[str]:
+    """Dotted module names a file imports, with relative imports resolved.
 
-    Enforces the first principle that the repo is the trading system and its
-    proof. A module the app never imports is not part of the system, however
-    correct it is — and correct-but-unused is the worse case, because it reads
-    as live code. Only ``src/`` is checked: ``scripts/`` holds tools, which are
-    allowed to stand alone.
-
-    Pre-existing subsystems the operator has deliberately parked (FX options,
-    the leveraged sleeve, the backtest engine) are exempt — they predate this
-    rule and deleting them is his call, not the audit's.
+    ``from x import y`` contributes both ``x`` and ``x.y``, because ``y`` may be
+    a submodule. Imports inside functions count: a lazy import is still a use.
     """
-    app = REPO / "app.py"
-    if not app.exists() or not SRC.exists():
-        return
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except (SyntaxError, OSError):
+        return set()
+    package = path.relative_to(REPO).with_suffix("").parts[:-1]
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package[: len(package) - (node.level - 1)]
+                stem = ".".join(base + ((node.module,) if node.module else ()))
+            else:
+                stem = node.module or ""
+            if stem:
+                found.add(stem)
+            found.update(f"{stem}.{alias.name}" if stem else alias.name
+                         for alias in node.names)
+        elif isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+    return found
 
-    exempt_prefixes = (
-        "src/fx_options/", "src/leveraged/", "src/backtesting/",
-        "src/data_collection/databento", "src/data_collection/fx_",
-    )
 
-    def imports_of(path: Path) -> set[str]:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
-        except (SyntaxError, OSError):
-            return set()
-        found: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module \
-                    and node.module.startswith("src."):
-                found.add(node.module)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("src."):
-                        found.add(alias.name)
-        return found
+def _resolve(module: str) -> list[Path]:
+    """Files in this repo that a dotted import name refers to.
 
-    def module_paths(module: str) -> list[Path]:
-        """A module may be a file or a package whose __init__ re-exports."""
-        base = REPO / module.replace(".", "/")
-        out = []
-        if (direct := base.with_suffix(".py")).exists():
-            out.append(direct)
+    Scripts import their siblings by bare name (``from ib_wait import ...``),
+    so ``scripts/`` is searched as well as the repo root.
+    """
+    out: list[Path] = []
+    for base in (REPO / module.replace(".", "/"), SCRIPTS / module):
+        if (file := base.with_suffix(".py")).exists():
+            out.append(file)
         if (pkg := base / "__init__.py").exists():
             out.append(pkg)
-        return out
+    return out
 
-    seen: set[str] = set()
-    queue = list(imports_of(app))
-    while queue:
-        module = queue.pop()
-        if module in seen:
-            continue
-        seen.add(module)
-        for path in module_paths(module):
-            queue.extend(imports_of(path) - seen)
 
+def check_reachability(report: Report) -> None:
+    """Flag code no live path reaches, and tests that only exercise such code.
+
+    Enforces the four tests of the project CLAUDE.md. The roots are ``app.py``
+    (test 1) and every tool in ``scripts/`` (test 3); anything they import,
+    transitively, is part of the system. A module outside that set is not,
+    however correct or well tested — correct-but-unused reads as live code,
+    which is the worse case. A test that imports nothing reachable tests nothing
+    the system runs (test 2).
+
+    Parked strategy ideas are exempt by operator decision (2026-09-15): the FX
+    options and leveraged sleeves are kept as unproven ideas, not live code, so
+    they are neither flagged nor counted as part of the system.
+
+    Whether each script is a genuine tool rather than a finished one-off is not
+    mechanically checkable; that stays with the reviewer.
+    """
+    roots = [REPO / "app.py", *sorted(SCRIPTS.glob("*.py"))]
     reachable: set[Path] = set()
-    for module in seen:
-        for path in module_paths(module):
-            reachable.add(path)
-            # A package __init__ that re-exports makes its siblings reachable.
-            if path.name == "__init__.py":
-                for sibling in path.parent.glob("*.py"):
-                    if sibling.name in path.read_text(
-                        encoding="utf-8", errors="ignore"
-                    ).replace(" import ", " ").replace(".", " ") or True:
-                        reachable.add(sibling)
-
-    test_blob = "\n".join(
-        f.read_text(encoding="utf-8", errors="ignore") for f in TESTS.rglob("*.py")
-    ) if TESTS.exists() else ""
+    queue = [p for p in roots if p.exists()]
+    while queue:
+        path = queue.pop()
+        if path in reachable:
+            continue
+        reachable.add(path)
+        for module in _module_imports(path):
+            queue.extend(t for t in _resolve(module) if t not in reachable)
+        # Importing a module executes every enclosing package __init__.
+        parent = path.parent
+        while parent != REPO and (init := parent / "__init__.py").exists():
+            if init not in reachable:
+                queue.append(init)
+            parent = parent.parent
 
     for path in sorted(SRC.rglob("*.py")):
         if path.name == "__init__.py" or path in reachable:
             continue
-        rel = str(path.relative_to(REPO)).replace("\\", "/")
-        if rel.startswith(exempt_prefixes):
-            continue
-        # A module with its own tests was deliberately built and verified;
-        # whether to keep an unwired subsystem is the operator's call, not the
-        # audit's. Unreachable AND untested is the defect this catches.
-        if path.stem in test_blob:
+        if str(path.relative_to(REPO)).replace("\\", "/").startswith(_PARKED_IDEAS):
             continue
         report.orphans.append(Finding(
             kind="unreachable-module",
-            subject=rel,
-            detail="app.py cannot reach this and no test covers it — not part "
-                   "of the live system. Wire it in, test it, or move it to "
-                   "the scratchpad",
+            subject=str(path.relative_to(REPO)).replace("\\", "/"),
+            detail="neither app.py nor a tool in scripts/ can reach this — not part "
+                   "of the system. Wire it in, or delete it (git history keeps it)",
         ))
+
+    if not TESTS.exists():
+        return
+    for path in sorted(TESTS.rglob("test_*.py")):
+        targets = {t for m in _module_imports(path) for t in _resolve(m)}
+        if not targets & reachable:
+            report.orphans.append(Finding(
+                kind="unreachable-test",
+                subject=str(path.relative_to(REPO)).replace("\\", "/"),
+                detail="imports nothing the live system reaches — it tests code "
+                       "that does not run. Delete it with that code",
+            ))
+
+
+def check_tracked_binaries(report: Report) -> None:
+    """Flag non-text and data files tracked in git.
+
+    The repo holds source text only: code, tests, config and the ``.tex`` /
+    ``.md`` documents. PDFs, figures, panels, notebooks and run outputs are
+    built or kept locally and never committed (operator decision, 2026-09-14).
+    Git's own text detection catches anything the suffix list misses. The one
+    exception is the compiled strategy documents in ``docs/``.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "--eol"], cwd=REPO,
+            capture_output=True, text=True, timeout=60, check=True,
+        ).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired) as exc:
+        report.binaries.append(Finding(
+            kind="tracked-binary",
+            subject="git",
+            detail=f"cannot list tracked files ({exc}) — the check did not run",
+        ))
+        return
+    for line in out.splitlines():
+        meta, _, path = line.partition("\t")
+        if not path or any(fnmatch.fnmatch(path, p) for p in _TRACKED_BINARY_EXCEPTIONS):
+            continue
+        if meta.startswith("i/-text") or Path(path).suffix.lower() in _BINARY_SUFFIXES:
+            report.binaries.append(Finding(
+                kind="tracked-binary",
+                subject=path,
+                detail="non-text or data file in git — build it locally, add its "
+                       "pattern to .gitignore and untrack it (git rm --cached)",
+            ))
 
 
 def _print(report: Report) -> None:
     blocks = (
         ("A. DECORATIVE STATE — config nothing reads", report.decorative),
         ("B. UNTESTED GUARDS — exceptions no test asserts", report.untested_guards),
-        ("C. UNDECLARED PRICE BASIS — panels with impossible moves", report.bad_panels),
-        ("D. ORPHAN ARTEFACTS — output nothing references", report.orphans),
+        ("C. UNGUARDED PRICE BASIS — impossible moves the live defences miss",
+         report.bad_panels),
+        ("D. ORPHAN ARTEFACTS — output and code nothing live reaches", report.orphans),
+        ("E. TRACKED BINARIES — non-text files in git", report.binaries),
     )
     for title, findings in blocks:
         print("")
@@ -446,7 +503,7 @@ def _print(report: Report) -> None:
         print(f"{report.total} finding(s). These are defects, not warnings.")
     print("Not mechanically checkable, so still on you: does every name describe")
     print("what the code does, and would anything fail if a docstring's claim")
-    print("were false? See CLAUDE.md, 'The failure mode this repo actually has'.")
+    print("were false? See ~/.claude/CLAUDE.md, 'Claims must be checkable'.")
 
 
 def main() -> int:
@@ -460,6 +517,7 @@ def main() -> int:
     check_untested_guards(report)
     check_orphan_artefacts(report)
     check_reachability(report)
+    check_tracked_binaries(report)
     if not args.skip_data:
         check_price_panels(report)
     _print(report)

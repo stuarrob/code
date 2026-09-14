@@ -24,8 +24,10 @@ import argparse
 import sys
 from pathlib import Path
 
+from src.data_collection.fmp_prices import DEFAULT_CACHE_DIR as PRICE_CACHE_DIR
 from src.data_collection.issuer_fundamentals import (
     DEFAULT_CACHE_PATH,
+    MIN_COVERAGE_FRAC,
     FundamentalsRouter,
     coverage_report,
     save_cache,
@@ -37,17 +39,6 @@ from src.data_collection.issuer_fundamentals import (
 # reveals itself immediately in the printed output.
 SMOKE_TICKERS = ["VOO", "VTI", "VUG", "VYM"]
 
-# Coverage threshold — refuse to overwrite the cache below this.
-# Rationale: a partial refresh that trashes the value factor for half the
-# universe is worse than a stale cache.
-#
-# Set to 20% for the current yield-only value factor. Empirical baseline:
-# ~28% of our 792-ticker universe pays a dividend (28.3% observed on the
-# 2026-07 refresh). Anything materially below that suggests FMP is
-# rate-limiting or the API key is failing. When the value factor upgrades
-# to yield + P/E + P/B (Premium FMP tier), tighten this to 0.60.
-MIN_COVERAGE_FRAC = 0.20
-
 
 def _load_universe(source: str = "union") -> list[str]:
     """Assemble the ETF universe from one or both of two sources.
@@ -56,8 +47,8 @@ def _load_universe(source: str = "union") -> list[str]:
         source: which universe to load.
             "defined"      -> just comprehensive_etf_list.py (hand-curated,
                               ~800 tickers, no leveraged/inverse/single-stock)
-            "price_cache"  -> every ticker with a parquet in ib_historical
-                              (~5000 today, includes noise: leveraged, tiny AUM)
+            "price_cache"  -> every ticker with a file in the FMP price cache
+                              (includes noise: leveraged, tiny AUM)
             "union"        -> the union of both. Default for --full so the
                               fundamentals cache covers anything we might score.
                               Costs 2 API calls per new ticker vs "defined".
@@ -66,17 +57,12 @@ def _load_universe(source: str = "union") -> list[str]:
         sorted list of unique tickers.
     """
     from src.data_collection.comprehensive_etf_list import COMPREHENSIVE_ETF_UNIVERSE
-    from pathlib import Path
 
     defined: set[str] = set()
     for tickers in COMPREHENSIVE_ETF_UNIVERSE.values():
         defined.update(tickers)
 
-    cache_dir = Path.home() / "trade_data" / "ETFTrader" / "ib_historical"
-    price_cache = {
-        p.stem for p in cache_dir.glob("*.parquet")
-        if p.stem != "manifest"
-    }
+    price_cache = {p.stem for p in PRICE_CACHE_DIR.glob("*.parquet")}
 
     if source == "defined":
         return sorted(defined)

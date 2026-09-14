@@ -123,7 +123,7 @@ def test_collect_prices_drops_a_recently_dead_fund(tmp_path):
     px = _panel(last_bar, n_tickers=60, n_days=400)
     px.loc[px.index[-20:], "T042"] = np.nan
     (tmp_path).mkdir(parents=True, exist_ok=True)
-    px.to_parquet(tmp_path / "etf_prices_ib.parquet")
+    px.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
 
     policy = load_policy()
     load = collect_prices(policy, processed_dir=tmp_path)
@@ -138,7 +138,7 @@ def test_collect_prices_drops_a_recently_dead_fund(tmp_path):
 def test_collect_prices_keeps_a_fully_fresh_panel_intact(tmp_path):
     last_bar = pd.Timestamp.today().normalize()
     px = _panel(last_bar, n_tickers=60, n_days=400)
-    px.to_parquet(tmp_path / "etf_prices_ib.parquet")
+    px.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
 
     load = collect_prices(load_policy(), processed_dir=tmp_path)
     assert load.excluded_stale == {}
@@ -177,18 +177,11 @@ def test_a_few_wild_funds_are_tolerated():
 
 
 @pytest.mark.unit
-def test_adjusted_panel_is_preferred_over_a_raw_one(tmp_path):
-    """Basis beats recency: the adjusted panel wins even when a day behind."""
-    today = pd.Timestamp.today().normalize()
-    adjusted = _panel(today - pd.Timedelta(days=1), n_tickers=40, n_days=400)
-    raw = _panel(today, n_tickers=40, n_days=400)
-    adjusted.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
-    raw.to_parquet(tmp_path / "etf_prices_ib.parquet")
-    assert _resolve_cached_prices(tmp_path).name == "etf_prices_adjusted.parquet"
-
-
-@pytest.mark.unit
-def test_raw_panel_is_used_only_when_no_adjusted_panel_exists(tmp_path):
+def test_only_the_adjusted_panel_is_ever_loaded(tmp_path):
+    """Prices come from FMP, dividend-adjusted. A raw panel on disk is never a fallback."""
     raw = _panel(pd.Timestamp.today().normalize(), n_tickers=40, n_days=400)
     raw.to_parquet(tmp_path / "etf_prices_ib.parquet")
-    assert _resolve_cached_prices(tmp_path).name == "etf_prices_ib.parquet"
+    with pytest.raises(FileNotFoundError, match="Refresh prices from FMP"):
+        _resolve_cached_prices(tmp_path)
+    raw.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
+    assert _resolve_cached_prices(tmp_path).name == "etf_prices_adjusted.parquet"

@@ -1,5 +1,4 @@
 # setup_windows.ps1 — build the conda env, install the package, verify.
-# Run AFTER the Option-A import refactor is in place.
 $ErrorActionPreference = "Stop"
 $RepoRoot  = $PSScriptRoot
 $CondaRoot = Join-Path $env:APPDATA "miniconda3"
@@ -14,10 +13,10 @@ if (& $CondaExe env list | Select-String -Pattern "^\s*$EnvName\s") {
 }
 $EnvPy = Join-Path $CondaRoot "envs\$EnvName\python.exe"
 & $EnvPy -m pip install -e $RepoRoot
-foreach ($d in @("raw","processed","logs","indicators","signals","ib_historical")) {
+foreach ($d in @("processed","logs","fmp_adjusted")) {
     $p = Join-Path $DataRoot $d
     if (-not (Test-Path $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }
 }
-& $EnvPy -c "import numpy, pandas, cvxpy, ib_insync, yfinance, src; import os; print('imports OK; DATA_DIR =', os.getenv('DATA_DIR'))"
+& $EnvPy -c "import numpy, pandas, cvxpy, ib_insync, yfinance, src; print('imports OK')"
 & $EnvPy -m pytest -q -m "not slow and not requires_data and not integration"
 Write-Host "Done."

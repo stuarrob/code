@@ -24,7 +24,6 @@ VALID_TOML = """
 [meta]
 name = "test-policy"
 version = 1
-tax_status = "taxable"
 
 [portfolio]
 num_positions = 20
@@ -55,8 +54,6 @@ cash_reserve = 70000
 
 [optimizer]
 risk_aversion = 1.5
-robustness_penalty = 0.7
-turnover_penalty = 0.2
 """
 
 

@@ -1,50 +1,39 @@
 \documentclass[11pt]{article}
 \usepackage{etftrader}
-\setdocmeta{Multi-factor ETF strategy --- v10.1}{12 September 2026}
+\setdocmeta{Multi-factor ETF strategy --- v10.2}{15 September 2026}
 
 \title{A Conservative Equity Portfolio\\
 \normalsize\mdseries That Is Not Smart Beta --- And Why That Is Acceptable}
 \author{ETFTrader --- operating document}
-\date{Version 10.1 \quad|\quad 12 September 2026}
+\date{Version 10.2 \quad|\quad 15 September 2026}
 
 \begin{document}
 \maketitle
 
 %======================================================================
-\begin{summarybox}[Read this first: the live system is scoring on the wrong data]
-\textbf{The applet has been ranking funds on raw prices.} The live matrix is
-built from FMP \texttt{historical-price-eod/full}, which adjusts for neither
-dividends nor splits. Two consequences, both live as of 2026-09-12:
+\begin{summarybox}[Read this first: the live price data was wrong until 15 September 2026]
+\textbf{Until then the applet ranked funds on raw prices.} The live matrix was built
+from FMP \texttt{historical-price-eod/full}, which adjusts for neither dividends nor
+splits. Unadjusted forward splits put VGT at \bad{$-87\%$} in one session on
+2026-04-17 (VUG $-83\%$, MGK $-80\%$, HDV $-80\%$, IWF and VO $-75\%$) and in the
+\bad{0.6th percentile} of momentum; with no dividend adjustment, momentum measured
+price return where every backtest measured total return, understating each fund by
+roughly its yield (IDV $5.1$pp, AMLP $4.8$pp, SCHD $2.0$pp).
 
 \smallskip
-\textbf{1. Unadjusted splits destroyed the growth complex.} On 2026-04-17 the
-panel records VGT at \bad{$-87\%$} in one session, VUG $-83\%$, MGK $-80\%$,
-HDV $-80\%$, IWF and VO $-75\%$. These are forward share splits that were never
-adjusted. VGT's true twelve-month return is $+22\%$; the panel reported
-$-85\%$, which placed the Vanguard technology fund in the \bad{0.6th
-percentile} of momentum, last of 577. The funds that would have balanced a
-value-heavy book were removed by arithmetic.
+\textbf{Fixed.} The strategy now loads one panel only, FMP's dividend-adjusted
+closes, refreshed from the applet, which refuses to load or score until prices
+reach the last completed US session.
+Interactive Brokers supplies the account and places orders; it is no longer a price
+source. The loader's basis guard and the hygiene screen stay in place, and the claims
+audit checks on every run that they catch the feed's residual unadjusted moves.
 
 \smallskip
-\textbf{2. No dividend adjustment.} Momentum therefore measures price return
-where every backtest measured total return, understating each fund by roughly
-its yield: IDV by $5.1$pp, AMLP $4.8$pp, DIV $4.5$pp, SCHD $2.0$pp.
-
-\smallskip
-\textbf{What this does and does not invalidate.} The backtests in this document
-ran on a dividend- and split-adjusted panel and are internally sound; spot
-checks confirm VGT at $+36\%$ there against $-85\%$ live. What is broken is the
-\emph{link} between them: the validated configuration and the running
-configuration are not on the same data, so \bad{no live holding decision taken
-on this matrix can be relied upon}, and the current thirty-name book is not
-what the specification in \S2 selects. Every number describing the live
-universe or its holdings is being reworked. The historical results stand until
-re-run on the rebuilt panel, at which point they are expected to move.
-
-\smallskip
-\textbf{Action: rebuild the panel from the adjusted endpoint, then re-run
-everything.} In progress. Until it lands, treat \S3--\S7 as a description of a
-system whose live inputs are known to be defective.
+\textbf{What this does and does not settle.} The backtests in this document ran on a
+dividend- and split-adjusted panel, so the live and tested systems now share a price
+basis. Two gaps remain (\S10): the backtests score three factors where the live
+strategy scores four, and the numbers in \S3.4, \S4 and \S7 cannot currently be
+reproduced, because the scripts behind them were never committed.
 \end{summarybox}
 
 \begin{summarybox}[What the portfolio is, and what it is not --- on clean backtest data]
@@ -372,14 +361,14 @@ exist today; the comparison between arms is fair, the absolute numbers are not.
 
 The whitelist cannot simply be deleted, because the contamination problem it
 solved is real. The precondition is a screen that detects leverage from
-behaviour rather than from ticker strings:
-\texttt{leverage\_detector.py} regresses each fund on the best-fitting
-candidate underlying and flags a mechanical multiple (high $|\beta|$ with the
-near-perfect $R^2$ only a multiple produces), a materially negative $\beta$,
-or a volatility above any unlevered fund's ceiling. On the live panel it
-catches 38 of 39 known levered and inverse products with \good{zero false
-positives} across 52 legitimate funds. Only with that in place does a
-rules-based universe become safe to test.
+behaviour rather than from ticker strings: regress each fund on the
+best-fitting candidate underlying and flag a mechanical multiple (high
+$|\beta|$ with the near-perfect $R^2$ only a multiple produces), a materially
+negative $\beta$, or a volatility above any unlevered fund's ceiling. A
+working-session version caught 38 of 39 known levered and inverse products with
+zero false positives across 52 legitimate funds, \bad{but it was never committed
+and no longer exists}. It must be rebuilt, with tests, before a rules-based
+universe is safe to test.
 
 %======================================================================
 \section{The factors do not deliver a premium here}
@@ -694,7 +683,7 @@ Not attempted here, and explicitly the next piece of work:
 \end{itemize}
 
 %======================================================================
-\section{True state, as of 12 September 2026}
+\section{True state, as of 15 September 2026}
 
 This section is the system of record. It is updated in the same pass as any
 change to the strategy path, and it separates what is \emph{known broken} from
@@ -708,7 +697,7 @@ what is merely \emph{unproven} --- the two are never merged.
 \toprule
 \thd{Component} & \thd{Live behaviour} & \thd{Status} \\
 \midrule
-Price panel & FMP EOD, the \texttt{/full} endpoint & \bad{Defective.} Raw: neither split- nor dividend-adjusted \\
+Price panel & FMP dividend-adjusted, refreshed in the applet & \good{Fixed} 2026-09-15; loading locked until current \\
 Universe & Hand-written whitelist, 578 funds & Frozen 2025-10-05; see \S3 \\
 Factors & Momentum, ``quality'', low-vol, value & Computed; quality and value are not what they are named \\
 Weights & 35 / 30 / 20 / 15 & Retained after walk-forward \\
@@ -720,19 +709,20 @@ Entry stop & 12\% & \bad{Displayed, never placed} \\
 Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
 \bottomrule
 \end{tabular}
-\caption{The live system. Three rows are defects rather than choices.}
+\caption{The live system. Two rows are defects rather than choices.}
 \end{table}
 
 \subsection{Known defects}
 
 \begin{enumerate}
-\item \textbf{The price panel is raw.} Unadjusted splits put VGT, VUG, MGK, VO,
-      IWF and HDV in the 0.6th momentum percentile; no dividend adjustment
-      understates every fund by its yield. \emph{Fix in progress: rebuild from
-      \texttt{historical-price-eod/dividend-adjusted}.} Interim mitigation is a
-      \texttt{split} flag in the hygiene screen, which drops the ten affected
-      funds --- a stopgap that excludes the growth complex entirely and is not
-      a fix.
+\item \textbf{No backtest describes the live strategy.} The backtests score three
+      factors; the live strategy scores four, with value at 15\%. The fundamentals
+      behind value are a snapshot with no history. \emph{Action: research backlog
+      item 1.}
+\item \textbf{Several results cannot be reproduced.} The scripts behind \S3.4,
+      \S4 and \S7 were never committed and no longer exist; the panels they ran
+      on are archived in the research workspace. These numbers fail pre-flight
+      gate 5 until re-run. \emph{Action: research backlog item 2.}
 \item \textbf{The book is one bet, not thirty.} Average pairwise correlation
       0.62, first principal component 66\%, effective independent bets
       \bad{1.7 of 30}, and correlation with a plain large-cap value fund
@@ -778,6 +768,14 @@ Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
 %======================================================================
 \section*{Changelog}
 \addcontentsline{toc}{section}{Changelog}
+
+\textbf{v10.2 (15 September 2026)} --- \good{Records that the live price panel is
+fixed}: the strategy loads only FMP dividend-adjusted closes, refreshed from the
+applet, which locks loading until prices are current; Interactive Brokers is the
+account and broker only. Replaces the raw-panel defect in \S10 with the two that
+remain: the three-versus-four-factor gap, and results in \S3.4, \S4 and \S7 whose
+scripts were never committed. Corrects \S3.5: the behavioural leverage detector
+was never committed and must be rebuilt.
 
 \textbf{v10.0 (12 September 2026)} --- \bad{Records that the live price panel is
 raw}: neither split- nor dividend-adjusted, which put the entire large-cap

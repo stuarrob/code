@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -42,30 +42,7 @@ from src.portfolio.policy import SmartBetaPolicy
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_IB_CACHE_DIR = Path.home() / "trade_data" / "ETFTrader" / "ib_historical"
 DEFAULT_PROCESSED_DIR = Path.home() / "trade_data" / "ETFTrader" / "processed"
-REFRESH_IB_CLIENT_ID = 31  # Distinct from ib_state's read-only client (30).
-
-ProgressCallback = Callable[[int, int, str], None]
-
-
-@dataclass(frozen=True)
-class RefreshResult:
-    """Outcome of :func:`refresh_prices_from_ib`.
-
-    Attributes:
-        n_current: Tickers already up-to-date (no IB request made).
-        n_stale: Tickers that were incrementally updated.
-        n_missing: Tickers that were freshly downloaded.
-        n_universe: Total tickers in the ETF universe.
-        parquet_path: Path where the combined price matrix was saved.
-    """
-
-    n_current: int
-    n_stale: int
-    n_missing: int
-    n_universe: int
-    parquet_path: Path
 
 _MIN_HISTORY_DAYS = 252
 _MAX_MISSING_PCT = 10.0
@@ -77,18 +54,11 @@ _MAX_STALENESS_DAYS = 7
 # looks fresh. Catches the case where the file keeps growing but individual
 # funds silently stop updating (SPLG was 10 months behind inside a fresh file).
 _MAX_STALE_TICKER_PCT = 5.0
-_PROCESSED_FILENAMES = (
-    "etf_prices_adjusted.parquet",
-    "etf_prices_db.parquet",
-    "etf_prices_ib.parquet",
-    "etf_prices_filtered.parquet",
-)
-
-# The only panel on a total-return basis. Preferred outright when present and
-# fresh, rather than left to win a freshness tie-break, because the basis
-# matters more than a day of recency: the other three are raw closes, and the
-# factors are specified on total return.
+# The FMP dividend-adjusted panel is the strategy's only price input, built by
+# src.data_collection.fmp_prices. Kept as a tuple because the claims audit
+# drives the basis guard over every panel the loader can pick.
 _ADJUSTED_FILENAME = "etf_prices_adjusted.parquet"
+_PROCESSED_FILENAMES = (_ADJUSTED_FILENAME,)
 
 # Basis assertion. A real ETF's worst honest session is about -20% (March
 # 2020), so an ordinary fund past this is an unadjusted split. Checked on load
@@ -163,7 +133,8 @@ def collect_prices(
 ) -> PriceLoad:
     """Load the most recent cached ETF price matrix and apply the quality filter.
 
-    Priority order (matches s2_collect.py): Databento → IB → yfinance.
+    Loads the FMP dividend-adjusted panel (total return). There is no other
+    panel and no fallback; the basis and freshness guards still run on load.
 
     Args:
         policy: The active policy (used for the min-history requirement
@@ -250,273 +221,26 @@ def collect_prices(
     )
 
 
-def cache_status(
-    cache_dir: Path = DEFAULT_IB_CACHE_DIR,
-    stale_days: int = 1,
-) -> dict[str, object]:
-    """Classify the per-ticker parquet cache without touching IB.
+def _resolve_cached_prices(processed_dir: Path) -> Path:
+    """Return the dividend-adjusted panel, the only panel the strategy loads.
 
-    Returns counts for ``current`` / ``stale`` / ``missing`` against the
-    full ETF universe, plus ``latest_bar`` (max last-date across all
-    per-ticker parquets) and ``n_universe``. Cheap enough to call on
-    every applet rerun.
-
-    A ticker is:
-      - ``current`` if its cache exists and the latest bar is within
-        ``stale_days`` of today,
-      - ``stale`` if its cache exists but the gap exceeds ``stale_days``,
-      - ``missing`` if there is no readable parquet (absent, empty, or
-        unreadable).
-    """
-    from src.data_collection.comprehensive_etf_list import load_full_universe
-
-    tickers, _ = load_full_universe()
-    cache_dir = Path(cache_dir)
-    today = pd.Timestamp.now().normalize()
-
-    current = stale = missing = 0
-    latest_bar: Optional[pd.Timestamp] = None
-    for t in tickers:
-        cache_file = cache_dir / f"{t}.parquet"
-        if not cache_file.exists():
-            missing += 1
-            continue
-        try:
-            df = pd.read_parquet(cache_file)
-            if df.empty:
-                missing += 1
-                continue
-            last_date = pd.Timestamp(df.index.max())
-            gap_days = (today - last_date).days
-            if gap_days <= stale_days:
-                current += 1
-            else:
-                stale += 1
-            if latest_bar is None or last_date > latest_bar:
-                latest_bar = last_date
-        except Exception:  # noqa: BLE001 — unreadable parquet ≈ missing
-            missing += 1
-
-    return {
-        "n_current": current,
-        "n_stale": stale,
-        "n_missing": missing,
-        "n_universe": len(tickers),
-        "latest_bar": latest_bar,
-    }
-
-
-def refresh_prices_from_ib(
-    ib_host: str = "127.0.0.1",
-    ib_port: int = 4001,
-    ib_client_id: int = REFRESH_IB_CLIENT_ID,
-    cache_dir: Path = DEFAULT_IB_CACHE_DIR,
-    processed_dir: Path = DEFAULT_PROCESSED_DIR,
-    duration: str = "5 Y",
-    rate_limit_interval: float = 12.0,
-    progress_callback: Optional[ProgressCallback] = None,
-) -> RefreshResult:
-    """Refresh the per-ticker parquet cache via IB Gateway, then rebuild
-    the combined price matrix.
-
-    Uses ``IBDataCollector``'s smart classification — CURRENT tickers
-    (gap <= stale_days) are skipped entirely, STALE tickers get an
-    incremental update, MISSING tickers get a full ``duration``
-    download. So a run against an already-up-to-date cache costs
-    seconds; a run against a stale cache costs minutes; the first-time
-    full download costs hours (rate-limit-bound).
-
-    Args:
-        ib_host / ib_port / ib_client_id: Gateway connection details.
-            ``ib_client_id`` defaults to :data:`REFRESH_IB_CLIENT_ID`
-            so it will not collide with the read-only snapshot connection.
-        cache_dir: Where per-ticker parquets live.
-        processed_dir: Where the combined ``etf_prices_ib.parquet`` is written.
-        duration / rate_limit_interval: Passed to ``IBDataCollector``.
-        progress_callback: Optional ``(i, total, ticker) -> None`` — the
-            applet uses this to drive a Streamlit progress bar.
-
-    Returns:
-        :class:`RefreshResult` summarising the run and giving the path
-        to the rebuilt price matrix (which :func:`collect_prices` will
-        then re-read).
+    Built by :func:`src.data_collection.fmp_prices.refresh_prices`. There is no
+    fallback: a raw panel would be refused by the basis guard anyway, so falling
+    back to one only turns a clear "refresh" message into a confusing basis error.
 
     Raises:
-        RuntimeError: If IB Gateway cannot be connected (bubbles up
-            from :func:`src.portfolio.ib_state.connect_read_only`).
+        FileNotFoundError: if the panel is absent or has no rows.
     """
-    from src.data_collection.comprehensive_etf_list import load_full_universe
-    from src.data_collection.ib_data_collector import IBDataCollector
-    from src.portfolio.ib_state import connect_read_only
-
-    cache_dir = Path(cache_dir)
-    processed_dir = Path(processed_dir)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-
-    tickers, _ = load_full_universe()
-    logger.info("Refreshing %d tickers via IB (client_id=%d)", len(tickers), ib_client_id)
-
-    ib = connect_read_only(host=ib_host, port=ib_port, client_id=ib_client_id)
-    try:
-        collector = IBDataCollector(
-            ib=ib,
-            cache_dir=str(cache_dir),
-            rate_limit_interval=rate_limit_interval,
-            duration=duration,
-        )
-
-        pre_status = cache_status(cache_dir=cache_dir)
-
-        # Adapter — collector's callback signature is (i, total, ticker, ok);
-        # the applet only cares about (i, total, ticker).
-        def _adapter(i: int, total: int, ticker: str, ok: bool) -> None:  # noqa: FBT001
-            if progress_callback is not None:
-                progress_callback(i, total, ticker)
-
-        prices, _ = collector.collect_universe(tickers, progress_callback=_adapter)
-    finally:
+    path = Path(processed_dir) / _ADJUSTED_FILENAME
+    if path.exists():
         try:
-            ib.disconnect()
-        except Exception:  # noqa: BLE001
-            logger.warning("ib.disconnect() raised — ignored during refresh cleanup")
-
-    out_path = processed_dir / "etf_prices_ib.parquet"
-    if prices is not None and not prices.empty:
-        prices.to_parquet(out_path)
-        logger.info("Saved refreshed price matrix: %s (%s)", out_path, prices.shape)
-
-    return RefreshResult(
-        n_current=pre_status["n_current"],
-        n_stale=pre_status["n_stale"],
-        n_missing=pre_status["n_missing"],
-        n_universe=pre_status["n_universe"],
-        parquet_path=out_path,
+            if len(pd.read_parquet(path, columns=[]).index):
+                return path
+        except (OSError, ValueError) as exc:
+            logger.warning("Unreadable price panel %s: %s", path, exc)
+    raise FileNotFoundError(
+        f"No price panel at {path}. Refresh prices from FMP in the app (Step 2)."
     )
-
-
-def rebuild_price_matrix(
-    cache_dir: Path = DEFAULT_IB_CACHE_DIR,
-    out_path: Optional[Path] = None,
-    progress_callback=None,
-) -> dict:
-    """Rebuild the wide processed price matrix from the per-ticker cache.
-
-    Root cause this fixes (2026-08-28): the FMP refresh tops up the
-    per-ticker parquets under ``cache_dir``, but the pipeline reads the
-    PROCESSED wide matrix (``etf_prices_ib.parquet``), which only the
-    nightly IB collector rebuilds. When that cron fails for weeks the
-    applet silently scores factors and prices proposals on stale data
-    (six weeks stale on 2026-08-28). This function closes the gap:
-    call it after any refresh so the matrix the model consumes matches
-    the per-ticker cache.
-
-    Args:
-        cache_dir: directory of per-ticker ``{TICKER}.parquet`` files.
-        out_path: matrix parquet to write. Defaults to
-            ``<processed>/etf_prices_ib.parquet``.
-        progress_callback: optional ``fn(done, total)`` for UI progress.
-
-    Returns:
-        Summary dict: n_tickers, n_days, start, end, out_path.
-    """
-    from src.data_collection.comprehensive_etf_list import load_full_universe
-
-    cache_dir = Path(cache_dir)
-    if out_path is None:
-        out_path = DEFAULT_PROCESSED_DIR / "etf_prices_ib.parquet"
-    out_path = Path(out_path)
-
-    tickers, _ = load_full_universe()
-    series: dict[str, pd.Series] = {}
-    total = len(tickers)
-    for i, t in enumerate(tickers):
-        if progress_callback and i % 200 == 0:
-            progress_callback(i, total)
-        p = cache_dir / f"{t}.parquet"
-        if not p.exists():
-            continue
-        try:
-            df = pd.read_parquet(p, columns=["close"])
-        except Exception:  # noqa: BLE001 — unreadable ticker ≈ skip
-            continue
-        if df.empty:
-            continue
-        s = df["close"].dropna()
-        if s.empty:
-            continue
-        s.index = pd.to_datetime(s.index)
-        series[t] = s[~s.index.duplicated(keep="last")]
-    if progress_callback:
-        progress_callback(total, total)
-
-    if not series:
-        raise ValueError(f"No usable per-ticker parquets under {cache_dir}")
-
-    matrix = pd.DataFrame(series).sort_index()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    matrix.to_parquet(out_path)
-    logger.info(
-        "Rebuilt price matrix: %d tickers x %d days (%s to %s) -> %s",
-        matrix.shape[1], matrix.shape[0],
-        matrix.index.min().date(), matrix.index.max().date(), out_path,
-    )
-    return {
-        "n_tickers": int(matrix.shape[1]),
-        "n_days": int(matrix.shape[0]),
-        "start": matrix.index.min(),
-        "end": matrix.index.max(),
-        "out_path": str(out_path),
-    }
-
-
-def _resolve_cached_prices(processed_dir: Path) -> Path:
-    """Return whichever cached parquet has the newest last bar.
-
-    Historically the priority was db -> ib -> yfinance, but that's wrong
-    when the daily cron writes IB parquets and the Databento parquet is
-    a stale snapshot. Picking by freshness means whichever collector
-    ran most recently wins, without hard-coding an ordering.
-    """
-    candidates: list[tuple[pd.Timestamp, Path]] = []
-    for filename in _PROCESSED_FILENAMES:
-        candidate = processed_dir / filename
-        if not candidate.exists():
-            continue
-        try:
-            end_date = pd.read_parquet(candidate, columns=[]).index.max()
-        except Exception:  # noqa: BLE001 — unreadable ≈ skip
-            continue
-        if pd.isna(end_date):
-            continue
-        candidates.append((pd.Timestamp(end_date), candidate))
-    if not candidates:
-        tried = ", ".join(_PROCESSED_FILENAMES)
-        raise FileNotFoundError(
-            f"No cached ETF price parquet under {processed_dir!s} "
-            f"(tried: {tried}). Run scripts/daily_etf_data.py or the "
-            f"'Refresh from IB' option in the Collect tab."
-        )
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    freshest_date = candidates[0][0]
-
-    # Prefer the total-return panel outright, provided it is not materially
-    # behind the freshest raw one. Basis beats recency: the factors are
-    # specified on total return, and every other panel here is raw closes.
-    for end_date, path in candidates:
-        if path.name == _ADJUSTED_FILENAME and (freshest_date - end_date).days <= 3:
-            logger.info(
-                "Loading prices from %s (last bar %s) — total-return basis",
-                path.name, end_date.date(),
-            )
-            return path
-
-    winner_date, winner_path = candidates[0]
-    logger.warning(
-        "Loading prices from %s (last bar %s) — RAW basis. The factors are "
-        "specified on total return; %s is absent or stale.",
-        winner_path.name, winner_date.date(), _ADJUSTED_FILENAME,
-    )
-    return winner_path
 
 
 def _assert_total_return_basis(prices: pd.DataFrame, source: str) -> None:

@@ -1,89 +1,58 @@
-# Python
+# ETFTrader tracks source text only: code, tests, config and the .tex / .md
+# documents. Everything below is built or kept locally and never committed
+# (operator decision 2026-09-14). scripts/audit_claims.py check E enforces it.
+
+# Python build and cache
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-pip-wheel-metadata/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-
-# Virtual Environment
-venv/
-ENV/
-env/
-.venv
-
-# IDEs
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-.DS_Store
-
-# Jupyter Notebook
-.ipynb_checkpoints
-*.ipynb_checkpoints/
-
-# pytest
+build/
+dist/
 .pytest_cache/
 .coverage
 htmlcov/
-.tox/
-.nox/
 
-# Data files (keep structure but not large data)
-data/raw/*.csv
-data/raw/prices/*.csv
-data/processed/*.csv
-data/indicators/*.csv
-data/signals/*.csv
-
-# Keep directory structure
-!data/raw/.gitkeep
-!data/raw/prices/.gitkeep
-!data/processed/.gitkeep
-!data/indicators/.gitkeep
-!data/signals/.gitkeep
-
-# Results
-results/*.csv
-results/*.json
-results/*.html
-results/*.pdf
-
-# Logs
-logs/*.log
-*.log
-
-# Environment variables
+# Environments and secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+venv/
+.venv/
 
-# OS
-.DS_Store
-Thumbs.db
+# Personal editor and Claude settings
+.vscode/
+.idea/
+*.code-workspace
+.claude/settings.local.json
+CLAUDE.local.md
 
-# LaTeX intermediate files
-*.aux
+# Binaries and data — built locally, never tracked
+*.pdf
+# Exception (operator decision 2026-09-15): the compiled strategy documents
+# are tracked so they can be read straight from the repo.
+!docs/*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.parquet
+*.feather
+*.pkl
+*.npy
+*.npz
+*.h5
+*.xlsx
+*.zip
+*.csv
+*.db
+
+# Notebooks are research, not the system: they live outside the repo
+*.ipynb
+.ipynb_checkpoints/
+
+# Logs and LaTeX intermediates
 *.log
+*.aux
 *.out
 *.toc
 *.lof
@@ -91,37 +60,15 @@ Thumbs.db
 *.fls
 *.fdb_latexmk
 *.synctex.gz
-*.nav
-*.snm
-*.vrb
 *.bbl
 *.blg
 *.bcf
 *.run.xml
 
-# Temporary files
-*.tmp
-*.bak
+# OS and editor droppings
+.DS_Store
+Thumbs.db
 *.swp
 *~
-
-# Generated figures — rebuilt from docs/research/figures_src/, never committed
-docs/img/*.png
-
-# Research intermediates
-docs/research/**/*.csv
-docs/research/**/*.npy
-docs/research/**/*.parquet
-
-# Research exhaust. The documents are the record; these are intermediates.
-# Scripts that build a figure or back a quoted number are tracked; their
-# output is not.
-docs/research/*.csv
-docs/research/*.txt
-docs/research/*_multi_regime_grid.csv
-docs/research/2026-07_*
-docs/research/2026-09-*
-
-# Research scripts and intermediates never enter the repo. They live in the
-# session scratchpad. The repo holds working, tested code and the documents.
-docs/research/
+*.tmp
+*.bak

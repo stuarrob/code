@@ -37,7 +37,6 @@ def _policy(cash_reserve: float = 5_000.0, drift: float = 0.05,
     return SmartBetaPolicy(
         name="test-policy",
         version=1,
-        tax_status="taxable",
         num_positions=num_positions,
         min_weight=0.02,
         max_weight=0.30,
@@ -51,8 +50,6 @@ def _policy(cash_reserve: float = 5_000.0, drift: float = 0.05,
         trailing_stop_pct=0.10,
         cash_reserve=cash_reserve,
         risk_aversion=1.5,
-        robustness_penalty=0.7,
-        turnover_penalty=0.2,
     )
 
 

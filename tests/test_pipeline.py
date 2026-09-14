@@ -2,12 +2,11 @@
 Pipeline Verification Tests
 
 Tests that verify:
-1. Trailing stops are placed on every BUY
-2. Rebalance count stays within limits (max 6/year)
-3. Universe size is correct
-4. Factor scores are produced
-5. Portfolio has correct number of positions
-6. Data paths resolve correctly
+1. Universe size is correct
+2. Factor scores are produced
+3. Portfolio has correct number of positions
+4. Rebalance count stays within limits (max 6/year)
+5. Data paths resolve correctly
 """
 
 from pathlib import Path
@@ -15,10 +14,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-
-# Project root (used to locate script files that we assert on for trailing-stop
-# checks — the src.* imports resolve via the editable install, not sys.path).
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ──────────────────────────────────────────────────────────
@@ -203,94 +198,12 @@ def test_rebalance_quarterly_max_4_per_year():
           f"({num_rebalances} total)")
 
 
-# ──────────────────────────────────────────────────────────
-# Test 5: Trailing stops in execution code
-# ──────────────────────────────────────────────────────────
-
-def test_trailing_stop_in_execute_script():
-    """Execution script must place trailing stop on every BUY."""
-    execute_path = PROJECT_ROOT / "notebooks" / "scripts" / "s7_execute.py"
-    code = execute_path.read_text(encoding="utf-8")
-
-    # Check for TRAIL order type
-    assert "orderType = \"TRAIL\"" in code or "orderType = 'TRAIL'" in code, \
-        "Missing TRAIL order type in execution script"
-
-    # Check trailing stop is on BUY fills
-    assert "trailingPercent" in code, \
-        "Missing trailingPercent in execution script"
-
-    # Check GTC time-in-force
-    assert "GTC" in code, \
-        "Missing GTC time-in-force for trailing stop"
-
-    # Check it's conditional on BUY action
-    assert 'action"] == "BUY"' in code or "action == 'BUY'" in code or \
-           "action\"] == \"BUY\"" in code, \
-        "Trailing stop not conditional on BUY action"
-
-    print("PASS: Trailing stop logic verified in s7_execute.py")
-
-
-def test_trailing_stop_in_notebook():
-    """Notebook Section 8 must place trailing stop on every BUY."""
-    nb_path = PROJECT_ROOT / "notebooks" / "reference" / "08_full_pipeline.ipynb"
-    nb_text = nb_path.read_text(encoding="utf-8")
-
-    # .ipynb JSON escapes quotes, so check for the key identifiers
-    assert "TRAIL" in nb_text, "Missing TRAIL order in notebook"
-    assert "trailingPercent" in nb_text, "Missing trailingPercent in notebook"
-    assert "GTC" in nb_text, "Missing GTC in notebook"
-    assert "TRAILING_STOP_PCT" in nb_text, "Missing TRAILING_STOP_PCT config"
-
-    print("PASS: Trailing stop logic verified in notebook 08")
-
-
-def test_trailing_stop_in_ib_execute():
-    """Standalone ib_execute_trades.py must place trailing stop on every BUY."""
-    script_path = PROJECT_ROOT / "scripts" / "ib_execute_trades.py"
-    if not script_path.exists():
-        pytest.skip("ib_execute_trades.py not found")
-
-    code = script_path.read_text(encoding="utf-8")
-    assert "TRAIL" in code, "Missing TRAIL in ib_execute_trades.py"
-    assert "trailingPercent" in code or "trailing_percent" in code or \
-           "TRAILING_STOP_PCT" in code, \
-        "Missing trailing percent config"
-
-    print("PASS: Trailing stop logic verified in ib_execute_trades.py")
-
+# Trailing-stop order payloads are pinned against the live execution path in
+# tests/test_portfolio/test_execution.py.
 
 # ──────────────────────────────────────────────────────────
-# Test 6: Data paths
+# Test 5: Data paths
 # ──────────────────────────────────────────────────────────
-
-def test_cached_data_exists():
-    """At least some cached IB data should exist."""
-    ib_cache = Path.home() / "trade_data" / "ETFTrader" / "ib_historical"
-    if not ib_cache.exists():
-        pytest.skip("IB cache directory not found")
-
-    parquets = list(ib_cache.glob("*.parquet"))
-    parquets = [f for f in parquets if f.stem != "manifest"]
-
-    assert len(parquets) > 100, f"Too few cached parquets: {len(parquets)}"
-    print(f"PASS: {len(parquets)} cached parquet files found")
-
-
-def test_pipeline_scripts_exist():
-    """All pipeline scripts should exist."""
-    scripts_dir = PROJECT_ROOT / "notebooks" / "scripts"
-    expected = ["s1_universe.py", "s2_collect.py", "s3_factors.py",
-                "s4_optimize.py", "s5_backtest.py", "s6_trades.py",
-                "s7_execute.py"]
-
-    for name in expected:
-        path = scripts_dir / name
-        assert path.exists(), f"Missing script: {name}"
-
-    print(f"PASS: All {len(expected)} pipeline scripts exist")
-
 
 # ──────────────────────────────────────────────────────────
 # Run all tests
@@ -304,11 +217,7 @@ if __name__ == "__main__":
         test_portfolio_correct_positions,
         test_rebalance_bimonthly_max_6_per_year,
         test_rebalance_quarterly_max_4_per_year,
-        test_trailing_stop_in_execute_script,
-        test_trailing_stop_in_notebook,
-        test_trailing_stop_in_ib_execute,
         test_cached_data_exists,
-        test_pipeline_scripts_exist,
     ]
 
     passed = 0

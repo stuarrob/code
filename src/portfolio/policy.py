@@ -23,7 +23,6 @@ from typing import Literal
 
 
 RebalanceFrequency = Literal["weekly", "monthly", "bimonthly", "quarterly"]
-TaxStatus = Literal["taxable", "tax_advantaged", "retirement"]
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "configs" / "etf_smart_beta.toml"
 
@@ -87,10 +86,7 @@ class SmartBetaPolicy:
         trailing_stop_pct: Trailing stop distance from high (0.10 = 10%).
         cash_reserve: Minimum USD cash to keep unallocated.
         risk_aversion: MVO risk-aversion parameter.
-        robustness_penalty: Axioma robustness weight in the optimizer.
-        turnover_penalty: Penalty on portfolio turnover.
         factor_lookbacks: Per-factor trading-day windows.
-        tax_status: Governs whether tax-lot / wash-sale logic applies.
     """
 
     name: str
@@ -105,10 +101,7 @@ class SmartBetaPolicy:
     trailing_stop_pct: float
     cash_reserve: float
     risk_aversion: float
-    robustness_penalty: float
-    turnover_penalty: float
     factor_lookbacks: FactorLookbacks = field(default_factory=FactorLookbacks)
-    tax_status: TaxStatus = "taxable"
 
     def __post_init__(self) -> None:
         if self.num_positions < 1:
@@ -178,8 +171,5 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
         trailing_stop_pct=risk["trailing_stop_pct"],
         cash_reserve=risk["cash_reserve"],
         risk_aversion=optimizer["risk_aversion"],
-        robustness_penalty=optimizer["robustness_penalty"],
-        turnover_penalty=optimizer["turnover_penalty"],
         factor_lookbacks=factor_lookbacks,
-        tax_status=meta.get("tax_status", "taxable"),
     )

@@ -1,7 +1,11 @@
 # ADR-0001: ETF smart-beta portfolio applet — deterministic core + LLM explainer
 
-**Status:** Proposed
+**Status:** Accepted — implemented in `app.py`
 **Date:** 2026-07-09
+**Updated:** 2026-09-15 — prices and fundamentals now come from FMP only, refreshed from the
+applet; IB is the account and the broker. The ETF-path notebook ritual (`s1…s7`) was removed
+from the repo (recover from commit `7fac03d`); the FX and leveraged code is kept as parked
+ideas.
 **Deciders:** Stuart (owner)
 
 > **Scope: ETF smart-beta strategy only.** The FX and leveraged strategies are explicitly
@@ -142,8 +146,8 @@ are out of the refactor blast radius entirely.
    (`data_collection` for ETFs, `factors`, `portfolio`, `backtesting`, `utils`) — skip FX/leveraged;
    `pytest` green in `etftrader`.
 2. [ ] Lock the ETF smart-beta **policy file** (factor targets, bands, cash buffer, tax status).
-3. [ ] Build `app.py` steps 1–3 (setup + run + proposed trades) — **read-only, no apply.**
-4. [ ] Add the LLM explanation/chat layer over the structured proposal (step 4).
-5. [ ] Add the guarded **Apply** switch with two-key safety + audit log (step 5) — last.
-6. [ ] Retire `s1…s7` (ETF path) as the operating surface; FX/leveraged (`s8…s12`) stay untouched
-   under `notebooks/` for their own later projects.
+3. [x] Build `app.py` steps 1–3 (setup + run + proposed trades) — **read-only, no apply.**
+4. [x] Add the LLM explanation/chat layer over the structured proposal (step 4).
+5. [x] Add the guarded **Apply** switch with two-key safety + audit log (step 5) — last.
+6. [x] Retire `s1…s7` (ETF path) as the operating surface — removed from the repo 2026-09-15;
+   FX/leveraged (`s8…s12`) stay under `notebooks/scripts/` as parked ideas.

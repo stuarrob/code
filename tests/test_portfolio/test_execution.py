@@ -47,14 +47,14 @@ pytestmark = pytest.mark.unit
 
 def _policy(trail_pct: float = 0.10) -> SmartBetaPolicy:
     return SmartBetaPolicy(
-        name="exec-test", version=1, tax_status="taxable",
+        name="exec-test", version=1,
         num_positions=5, min_weight=0.02, max_weight=0.30,
         factor_weights=FactorWeights(0.35, 0.30, 0.20, 0.15),
         factor_lookbacks=FactorLookbacks(252, 21, 252, 252, 60),
         rebalance_frequency="bimonthly", drift_threshold=0.05,
         entry_stop_loss_pct=0.12, trailing_stop_pct=trail_pct,
         cash_reserve=0.0,
-        risk_aversion=1.0, robustness_penalty=0.5, turnover_penalty=0.1,
+        risk_aversion=1.0,
     )
 
 

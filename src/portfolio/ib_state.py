@@ -38,26 +38,32 @@ DEFAULT_IB_CLIENT_ID = 30  # Reserved for the applet — avoids collision with
                             # existing scripts using 1/2/5/6/7/15/16/20/22.
 DEFAULT_IB_TIMEOUT = 10
 
-DEFAULT_PRICE_CACHE_DIR = Path.home() / "trade_data" / "ETFTrader" / "ib_historical"
+# Prices come from the FMP dividend-adjusted panel; IB supplies the account only.
+DEFAULT_PRICE_PANEL = (
+    Path.home() / "trade_data" / "ETFTrader" / "processed" / "etf_prices_adjusted.parquet"
+)
 
 
 def back_project_equity_curve(
     snapshot: "IBSnapshot",
     days: int = 365,
-    price_cache_dir: Path = DEFAULT_PRICE_CACHE_DIR,
+    price_panel_path: Path = DEFAULT_PRICE_PANEL,
     hold_cash_flat: bool = True,
 ) -> pd.DataFrame:
     """Back-project the value of the CURRENT book over the last `days`.
 
-    Takes today's positions (shares per ticker) and multiplies by the
-    historical close of each ticker. Cash is held at today's balance
+    Takes today's positions (shares per ticker) and multiplies by each
+    ticker's dividend-adjusted close. Cash is held at today's balance
     (`hold_cash_flat=True`) since we do not track historical cash flow
     changes locally.
+
+    Adjusted closes equal actual closes on the latest date and are scaled down
+    before each distribution, so the curve ends at today's value and its slope
+    is total return (price plus reinvested dividends).
 
     This ignores:
       - trades made during the window (turnover)
       - cash contributions / withdrawals
-      - dividends (unless already reflected in the price series)
 
     So the curve is NOT actual equity — it's the trajectory the CURRENT
     portfolio would have shown if held unchanged for the window.
@@ -67,7 +73,7 @@ def back_project_equity_curve(
     Args:
         snapshot: the live IB snapshot with `positions` populated.
         days: how far back to project. 365 = one year.
-        price_cache_dir: where the per-ticker parquets live.
+        price_panel_path: the wide adjusted-close panel (dates x tickers).
         hold_cash_flat: if True, cash contribution is a flat line at
             `snapshot.cash`. Otherwise cash is excluded.
 
@@ -89,22 +95,25 @@ def back_project_equity_curve(
     end_date = _ts.normalize()
     start_date = end_date - pd.Timedelta(days=days)
 
+    if not Path(price_panel_path).exists():
+        logger.warning(f"back_project_equity_curve: no price panel at {price_panel_path}")
+        return pd.DataFrame(columns=["book_value", "cash", "total"])
+    try:
+        panel = pd.read_parquet(price_panel_path)
+    except (OSError, ValueError) as exc:
+        logger.warning(f"back_project_equity_curve: unreadable panel: {exc}")
+        return pd.DataFrame(columns=["book_value", "cash", "total"])
+    panel = panel[(panel.index >= start_date) & (panel.index <= end_date)]
+
     frames: dict[str, pd.Series] = {}
     shares: dict[str, float] = {}
     for pos in positions:
-        parquet = price_cache_dir / f"{pos.ticker}.parquet"
-        if not parquet.exists():
+        if pos.ticker not in panel.columns:
             continue
-        try:
-            df = pd.read_parquet(parquet, columns=["close"])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"back_project_equity_curve: {pos.ticker}: {exc}")
+        series = panel[pos.ticker].dropna()
+        if series.empty:
             continue
-        # Trim to window; keep only up to end_date.
-        df = df[(df.index >= start_date) & (df.index <= end_date)]
-        if df.empty:
-            continue
-        frames[pos.ticker] = df["close"]
+        frames[pos.ticker] = series
         shares[pos.ticker] = pos.shares
 
     if not frames:
