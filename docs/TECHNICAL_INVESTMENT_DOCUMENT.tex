@@ -12,9 +12,8 @@
 
 %======================================================================
 \begin{summarybox}[Read this first: the live price data was wrong until 15 September 2026]
-\textbf{Until then the applet ranked funds on raw prices.} The live matrix was built
-from FMP \texttt{historical-price-eod/full}, which adjusts for neither dividends nor
-splits. Unadjusted forward splits put VGT at \bad{$-87\%$} in one session on
+\textbf{Until then the applet ranked funds on raw prices}, adjusted for neither
+splits nor dividends. Unadjusted forward splits put VGT at \bad{$-87\%$} in one session on
 2026-04-17 (VUG $-83\%$, MGK $-80\%$, HDV $-80\%$, IWF and VO $-75\%$) and in the
 \bad{0.6th percentile} of momentum; with no dividend adjustment, momentum measured
 price return where every backtest measured total return, understating each fund by
@@ -24,16 +23,15 @@ roughly its yield (IDV $5.1$pp, AMLP $4.8$pp, SCHD $2.0$pp).
 \textbf{Fixed.} The strategy now loads one panel only, FMP's dividend-adjusted
 closes, refreshed from the applet, which refuses to load or score until prices
 reach the last completed US session.
-Interactive Brokers supplies the account and places orders; it is no longer a price
-source. The loader's basis guard and the hygiene screen stay in place, and the claims
-audit checks on every run that they catch the feed's residual unadjusted moves.
+Interactive Brokers is the account and broker only. The basis guard and hygiene
+screen stay, and the claims audit proves on every run that they catch residual
+unadjusted moves.
 
 \smallskip
-\textbf{What this does and does not settle.} The backtests in this document ran on a
-dividend- and split-adjusted panel, so the live and tested systems now share a price
-basis. Two gaps remain (\S10): the backtests score three factors where the live
-strategy scores four, and the numbers in \S3.4, \S4 and \S7 cannot currently be
-reproduced, because the scripts behind them were never committed.
+\textbf{What this does and does not settle.} Live and tested systems now share a
+price basis. Two gaps remain (\S10): the backtests score three factors where live
+scores four, and the numbers in \S3.4, \S4 and \S7 cannot be reproduced, because
+their scripts were never committed.
 \end{summarybox}
 
 \begin{summarybox}[What the portfolio is, and what it is not --- on clean backtest data]
@@ -56,8 +54,7 @@ out-of-sample Sharpe across ten folds).
 picked at random from the same 613-fund list, the live selection lands at the
 \bad{21st percentile} and gives up $0.54$pp/yr; holding all 613 equal-weight
 beats it by $1.5$pp/yr (\S3.4). Its whole contribution is lower volatility and a
-shallower drawdown. That is worth having, but it is an argument for a
-low-volatility rule, not for a factor model.
+shallower drawdown --- an argument for a low-volatility rule, not a factor model.
 
 \textbf{The recommendation is to keep it as a conservative sleeve} --- and to
 stop calling it a factor strategy until the factor work in \S9 is done.
