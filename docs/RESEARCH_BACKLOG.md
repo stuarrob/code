@@ -48,15 +48,21 @@ panels and confirm the published numbers; then re-run on the current FMP panel.
 **Why:** the curated list is a larger decision than the factor model (TID §3). The operator
 decided on 2026-09-12 to screen by rules and redo the backtests.
 
-**Preconditions:**
-- Rebuild the behavioural leverage detector, with tests. The working-session version was
-  never committed and is lost (TID §3.5).
-- Fetch fund profiles (asset class) for the full universe. The fetch script was removed on
-  2026-09-15; recover it with `git show 7fac03d:scripts/build_fund_profiles.py`.
-- Check the exclusion vocabulary against full asset-class counts, not a sample.
+**Preconditions — done 2026-09-15** (`~/trade_data/ETFTrader/research/2026-09-15_phase1/`,
+see its `NOTES.md`): leverage detector rebuilt with tests (39/40 recall, 0 false positives on
+a known set); profiles fetched for 4,837 of 5,042 symbols; point-in-time rules universe
+built at 188 month-ends — 917 equity funds at 2026-09-14 against 641 curated, recovering
+SPYM, QQQM, VT, VXF. Pre-flight G2/G3 pass on the rules panel; G1/G4 await a scores cache.
 
-**Test:** the rules set in TID §10 open question 1 against the 578-fund baseline, on the FMP
-panel with the full-universe download switched on in the app. Pre-flight both.
+**Tested 2026-09-15** (phase 2 and 3 in the same folder, all arms pre-flight G1–G4 PASS):
+- Momentum-only, top 30 equal-weight: curated-equity 11.7%/yr vs rules 11.2% — the wider
+  universe does not help momentum (−0.5pp, t −0.7). Both beat 100% of random draws; both
+  trail SPY (−1.8pp, t −0.95); a cluster cap halves return.
+- The current three-factor strategy: rules universe 10.0%/yr vs curated 8.1% without a
+  stop (+1.9pp, Sharpe 0.61 vs 0.57, drawdown −34% vs −26%); on the rules universe it
+  matches ACWI (−0.4pp, t −0.2). The 10% GTC trailing stop costs 3.4–3.6pp/yr in every
+  universe and window and makes the strategy significantly worse than ACWI (t −2.1).
+  No-re-entry changes nothing.
 
 ## 4. Replace the factors that are not what they are named (P1)
 
