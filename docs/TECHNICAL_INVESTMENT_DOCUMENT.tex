@@ -1,11 +1,11 @@
 \documentclass[11pt]{article}
 \usepackage{etftrader}
-\setdocmeta{Multi-factor ETF strategy --- v10.2}{15 September 2026}
+\setdocmeta{Multi-factor ETF strategy --- v10.3}{15 September 2026}
 
 \title{A Conservative Equity Portfolio\\
 \normalsize\mdseries That Is Not Smart Beta --- And Why That Is Acceptable}
 \author{ETFTrader --- operating document}
-\date{Version 10.2 \quad|\quad 15 September 2026}
+\date{Version 10.3 \quad|\quad 15 September 2026}
 
 \begin{document}
 \maketitle
@@ -30,7 +30,7 @@ unadjusted moves.
 \smallskip
 \textbf{What this does and does not settle.} Live and tested systems now share a
 price basis. Two gaps remain (\S10): the backtests score three factors where live
-scores four, and the numbers in \S3.4, \S4 and \S7 cannot be reproduced, because
+scores four, and the numbers in \S3.4, \S4 and \S6 cannot be reproduced, because
 their scripts were never committed.
 \end{summarybox}
 
@@ -574,6 +574,12 @@ average stopped trade realises $-3.9\%$ and only $16\%$ of stops are in profit:
 the trail is cutting positions on noise, not protecting gains.}
 \end{table}
 
+\textbf{Where the live stop differs from this model (since 2026-09-15).} When a
+sale leaves a fund's stops larger than the shares still held, the oversized stops
+are cancelled and the remaining shares are put under one fresh stop, which starts
+10\% below that day's price and so re-anchors the high-water mark. The model above
+never re-anchors. The effect is unmeasured (open question 5 in \S10).
+
 \subsection{Why a 10\% stop does not cap the drawdown at 10\%}
 
 The question is natural and the answer is instructive. Each tranche's loss from
@@ -680,6 +686,7 @@ Not attempted here, and explicitly the next piece of work:
 \end{itemize}
 
 %======================================================================
+\clearpage
 \section{True state, as of 15 September 2026}
 
 This section is the system of record. It is updated in the same pass as any
@@ -701,7 +708,8 @@ Weights & 35 / 30 / 20 / 15 & Retained after walk-forward \\
 Selection & Global top 30 by composite score & No diversification constraint \\
 Weighting & $e^{-\mathrm{rank}/30}$, 1.97--5.19\% & Policy bounds not applied \\
 Optimiser & RankBased & MVO present but not live \\
-Trailing stop & 10\% GTC, intraday & Behavioural, not evidenced (\S8) \\
+Trailing stop & 10\% GTC, intraday & Behavioural, not evidenced (\S7) \\
+Long-only guard & Current mandate: stops never exceed holdings; shorts covered & \good{Added} 2026-09-15 \\
 Entry stop & 12\% & \bad{Displayed, never placed} \\
 Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
 \bottomrule
@@ -717,7 +725,7 @@ Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
       behind value are a snapshot with no history. \emph{Action: research backlog
       item 1.}
 \item \textbf{Several results cannot be reproduced.} The scripts behind \S3.4,
-      \S4 and \S7 were never committed and no longer exist; the panels they ran
+      \S4 and \S6 were never committed and no longer exist; the panels they ran
       on are archived in the research workspace. These numbers fail pre-flight
       gate 5 until re-run. \emph{Action: research backlog item 2.}
 \item \textbf{The book is one bet, not thirty.} Average pairwise correlation
@@ -760,17 +768,34 @@ Benchmark & MSCI ACWI & Correct hurdle (\S5) \\
 \item \emph{Is the close-triggered stop genuinely better?} It was the only
       variant to beat buy-and-hold on 50 years of S\&P data, but it cannot be a
       GTC order and needs a daily job that does not exist.
+\item \emph{Does re-anchoring a resized stop change the stop's results?} Re-run
+      the \S7 stop backtest with the live rule --- cancel stops that exceed the
+      holding after a sale and re-cover the rest at the current price --- and
+      compare return, drawdown and stops per year with the table in \S7.
 \end{enumerate}
 
 %======================================================================
 \section*{Changelog}
 \addcontentsline{toc}{section}{Changelog}
 
+\textbf{v10.3 (15 September 2026)} --- \bad{Records a live execution defect,
+fixed the same day.} Sales never cancelled or resized the trailing stops on the
+shares sold, and the applet's snapshot could not see stops placed by earlier
+sessions. By 15 September 67 funds carried more stop shares than were held,
+and three stops had already fired into short positions (EWH $-38$, FAAR $-33$,
+IMOM $-24$ shares). The fix enforces the current long-only mandate: every proposal
+cancels stops that would exceed post-trade holdings before any sale, re-covers
+the remaining shares, and covers any short, and execution refuses a proposal
+that could go short. A future long-short mandate would replace this invariant by design, not bypass it. Tidy-up the same morning: 93 stops cancelled, three shorts
+covered, 12 stops re-covering 1{,}825 shares; verified afterwards with no shorts
+and no stop above holdings. Adds the long-only row to \S10 and notes in \S7 that
+a resized stop re-anchors its high-water mark, which the stop model does not.
+
 \textbf{v10.2 (15 September 2026)} --- \good{Records that the live price panel is
 fixed}: the strategy loads only FMP dividend-adjusted closes, refreshed from the
 applet, which locks loading until prices are current; Interactive Brokers is the
 account and broker only. Replaces the raw-panel defect in \S10 with the two that
-remain: the three-versus-four-factor gap, and results in \S3.4, \S4 and \S7 whose
+remain: the three-versus-four-factor gap, and results in \S3.4, \S4 and \S6 whose
 scripts were never committed. Corrects \S3.5: the behavioural leverage detector
 was never committed and must be rebuilt.
 

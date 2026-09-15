@@ -157,6 +157,20 @@ Rules:
    there, the fix goes in one of those three places, with a test.
 7. **Nothing about strategy performance is asserted without pre-flight.** See Pre-flight
    above. `scripts/preflight_backtest.py` must pass on the exact inputs.
+8. **The account is long-only for now; no stop may exceed the shares held.** The
+   operator may move to long-short later (stated 2026-09-15). That is a deliberate policy
+   change that replaces this invariant — short targets, buy-stops on shorts, margin
+   limits — never a bypass of it. Until then: every proposal
+   carries a stop plan (`proposal.plan_stops`): stops that would exceed post-trade
+   holdings are cancelled before any sale, by the API client that placed them, and the
+   remaining shares are re-covered; shorts are covered to flat. `validate_long_only`
+   runs in `propose_trades` and again in `execute_proposal` before any order, and a sale
+   whose stop cannot be cancelled is skipped. The snapshot must call `reqAllOpenOrders()`
+   — without it a fresh connection sees none of the stops earlier sessions placed. This
+   exists because on 2026-09-15 sells had left their stops in place: 67 funds carried more
+   stop shares than holdings and three stops had fired into shorts (EWH, FAAR, IMOM). Do
+   not bypass the invariant, and do not attach a stop to a buy IB did not accept. Pinned
+   by `tests/test_portfolio/test_long_only.py`.
 
 ## Where the other rules live
 

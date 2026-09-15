@@ -24,7 +24,7 @@ here.
 **Why:** the backtests score three factors (momentum, quality, low volatility); the live
 strategy scores four, with value at 15%. Until value is in the backtest, no backtest
 describes the live system. This also completes the factor-weight calibration: the
-walk-forward in TID §7 kept 35/30/20/15 on the three-factor backtest only.
+walk-forward in TID §6 kept 35/30/20/15 on the three-factor backtest only.
 
 **Test:** add value to the rolling-score backtest, re-run the walk-forward and the
 random-selection null on the current FMP panel, and pre-flight both.
@@ -36,7 +36,7 @@ or state the bias beside every number.
 ## 2. Reproduce the numbers whose scripts were lost (P0)
 
 **Why:** TID §3.4 (curation versus selection), §4 (factor quintiles and the factor-ETF
-control) and §7 (walk-forward) came from scripts that were never committed and no longer
+control) and §6 (walk-forward) came from scripts that were never committed and no longer
 exist. The panels they ran on are archived in `research/2026-09-14_archived/`. A number
 nobody can reproduce fails pre-flight gate 5.
 
@@ -93,7 +93,7 @@ realistic cost model.
 ## Standing caveats
 
 - **Fixing the price data did not fix concentration.** The cause is the factor
-  definitions (TID §10, defect 2).
+  definitions (TID §10, defect 3).
 - **The adjusted feed carries residual unadjusted corporate actions** (for example the
   iShares Morningstar funds on 2020-05-04). The hygiene screen drops them, and audit check C
   proves that on every run.
@@ -102,7 +102,7 @@ realistic cost model.
 
 ## Completed
 
-- Factor efficacy (TID §4) and walk-forward of the weights (TID §7), 2026-09-12. The results
+- Factor efficacy (TID §4) and walk-forward of the weights (TID §6), 2026-09-12. The results
   stand in the document, but see item 2.
 - Price basis: the live strategy and the backtests share the FMP dividend-adjusted basis
   (2026-09-15).
