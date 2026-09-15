@@ -191,6 +191,18 @@ class OpenOrder:
     tif: str  # "DAY" | "GTC" | ...
     status: str  # "Submitted" | "PreSubmitted" | "Filled" | ...
     order_id: int
+    # IB's account-wide permanent id, and the API client that placed the order.
+    # IB lets a client cancel only its own orders, so cancelling a stop means
+    # connecting as ``client_id`` and matching on ``perm_id``.
+    perm_id: int = 0
+    client_id: int = 0
+
+    @property
+    def open_qty(self) -> int:
+        """Shares still working on this order."""
+        if self.remaining_qty > 0:
+            return int(self.remaining_qty)
+        return max(int(self.total_qty) - int(self.filled_qty), 0)
 
 
 @dataclass(frozen=True)
@@ -550,7 +562,16 @@ def _fetch_daily_pnl(
 
 
 def _extract_open_orders(ib: "IB") -> list[OpenOrder]:
+    """Every working order on the account, whichever API client placed it.
+
+    ``ib.openTrades()`` alone lists only orders this connection knows about; a
+    fresh client sees none of the stops earlier sessions placed. Found
+    2026-09-15: the snapshot reported 0 open stops while 121 were live, so the
+    applet could not see stops left behind by sells. ``reqAllOpenOrders()``
+    first loads the account-wide list.
+    """
     out: list[OpenOrder] = []
+    ib.reqAllOpenOrders()
     for t in ib.openTrades():
         order = t.order
         status = t.orderStatus
@@ -568,6 +589,8 @@ def _extract_open_orders(ib: "IB") -> list[OpenOrder]:
                 tif=order.tif or "DAY",
                 status=status.status or "Unknown",
                 order_id=int(order.orderId),
+                perm_id=int(getattr(order, "permId", 0) or 0),
+                client_id=int(getattr(order, "clientId", 0) or 0),
             )
         )
     return out

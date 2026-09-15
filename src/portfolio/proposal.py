@@ -40,7 +40,7 @@ except ModuleNotFoundError:
     import logging
     logger = logging.getLogger(__name__)
 
-from src.portfolio.ib_state import IBSnapshot, Position
+from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
 from src.portfolio.policy import SmartBetaPolicy
 from src.backtesting.costs import TransactionCostModel
 
@@ -51,6 +51,57 @@ DEFAULT_MIN_TRADE_NOTIONAL = 500.0  # USD
 ACTION_BUY = "BUY"
 ACTION_SELL = "SELL"
 ACTION_EXTEND = "EXTEND"
+# Buy back a short position to flat. The mandate is long-only, so a short is a
+# defect to close, never a position to manage.
+ACTION_COVER = "COVER"
+
+
+class LongOnlyViolation(ValueError):
+    """Raised when a proposal could leave the account short.
+
+    Deliberately fatal. Added 2026-09-15 after sells left their trailing stops
+    in place: 67 funds carried more stop shares than were held, and three stops
+    had already fired into short positions (EWH, FAAR, IMOM).
+    """
+
+
+@dataclass(frozen=True)
+class StopPlan:
+    """Trailing-stop ledger for one ticker across a rebalance.
+
+    Invariant (checked by :func:`validate_long_only`): stops left in place plus
+    stops placed can never exceed the shares held after the trades, so no stop
+    can ever sell shares the account does not own.
+
+    Attributes:
+        ticker: symbol.
+        current_shares: long shares held before the trades (0 if flat or short).
+        post_trade_shares: long shares held after the trades.
+        existing_stops: open TRAIL SELL orders on this ticker at snapshot time.
+        cancel_orders: the subset of ``existing_stops`` to cancel.
+        new_stop_shares: shares a BUY / EXTEND trade will put under a new stop.
+        recover_stop_shares: shares to put back under a stop because a stop
+            covering them was cancelled.
+    """
+    ticker: str
+    current_shares: int
+    post_trade_shares: int
+    existing_stops: tuple[OpenOrder, ...]
+    cancel_orders: tuple[OpenOrder, ...]
+    new_stop_shares: int
+    recover_stop_shares: int
+
+    @property
+    def existing_stop_shares(self) -> int:
+        return sum(o.open_qty for o in self.existing_stops)
+
+    @property
+    def kept_stop_shares(self) -> int:
+        return self.existing_stop_shares - sum(o.open_qty for o in self.cancel_orders)
+
+    @property
+    def stop_shares_after(self) -> int:
+        return self.kept_stop_shares + self.new_stop_shares + self.recover_stop_shares
 
 
 @dataclass(frozen=True)
@@ -125,6 +176,7 @@ class TradeProposal:
     cash_after: float
     n_positions_after: int
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    stop_plan: tuple[StopPlan, ...] = field(default_factory=tuple)
 
 
 # ────────────────────────────────────────────────────────────────
@@ -229,7 +281,15 @@ def propose_trades(
     cash_mode = cash_budget > 0
     drift = float(policy.drift_threshold) * (0.5 if cash_mode else 1.0)
 
+    short_tickers = {p.ticker for p in snapshot.short_positions}
+
     for ticker in sorted(all_tickers):
+        if ticker in short_tickers:
+            warnings.append(
+                f"{ticker}: account is short — covered to flat this run; any "
+                f"target weight is bought on the next rebalance"
+            )
+            continue
         target_pct = float(target_weights.get(ticker, 0.0))
         current_shares, market_price, current_value = current.get(
             ticker, (0, 0.0, 0.0),
@@ -339,10 +399,39 @@ def propose_trades(
     #     buys - sells  <=  available_cash
     # When violated, scale every BUY / EXTEND down proportionally.
     # SELLs are never touched (do not force churn).
+    # ────────────────────────────────────────────────────────────
+    # LONG-ONLY: cover every short to flat (2026-09-15)
+    # ────────────────────────────────────────────────────────────
+    # A short is always closed in full, whatever its size, and is never
+    # scaled by the cash cap below.
+    for p in snapshot.short_positions:
+        shares = int(round(-float(p.shares)))
+        if shares <= 0:
+            continue
+        price = float(p.market_price) if p.market_price > 0 else fallback_price.get(p.ticker, 0.0)
+        notional = shares * price
+        cur_pct = float(p.market_value) / float(snapshot.nav) if snapshot.nav > 0 else 0.0
+        trades.append(Trade(
+            ticker=p.ticker, action=ACTION_COVER,
+            current_shares=-shares, target_shares=0, delta_shares=shares,
+            market_price=price, delta_notional=float(notional),
+            est_cost=float(cost_model.calculate_trade_cost(notional, is_buy=True)),
+            current_weight_pct=cur_pct, target_weight_pct=0.0,
+            weight_gap_pct=-cur_pct,
+        ))
+        warnings.append(
+            f"{p.ticker}: short {shares} shares — COVER to flat (long-only mandate)"
+        )
+
+    cover_notional = sum(t.delta_notional for t in trades if t.action == ACTION_COVER)
     available_cash = (
         float(snapshot.cash) + float(cash_budget) - float(policy.cash_reserve)
+        - cover_notional
     )
-    buys_notional = sum(t.delta_notional for t in trades if t.delta_shares > 0)
+    buys_notional = sum(
+        t.delta_notional for t in trades
+        if t.delta_shares > 0 and t.action != ACTION_COVER
+    )
     sells_notional = sum(t.delta_notional for t in trades if t.delta_shares < 0)
     net_cash_out = buys_notional - sells_notional
 
@@ -351,7 +440,7 @@ def propose_trades(
         scale = max_allowed_buys / buys_notional
         rebuilt: list[Trade] = []
         for t in trades:
-            if t.delta_shares <= 0:
+            if t.delta_shares <= 0 or t.action == ACTION_COVER:
                 rebuilt.append(t)
                 continue
             new_shares = int(t.delta_shares * scale)
@@ -495,7 +584,22 @@ def propose_trades(
         current_nav=snapshot.nav, investable_nav=investable_nav,
     ) if factor_scores is not None and not factor_scores.empty else ()
 
-    return TradeProposal(
+    stop_plan = plan_stops(snapshot, trades)
+    n_cancel = sum(len(s.cancel_orders) for s in stop_plan)
+    if n_cancel:
+        warnings.append(
+            f"Stops: cancel {n_cancel} trailing stop(s) that would exceed shares held "
+            f"after the trades; re-cover {sum(s.recover_stop_shares for s in stop_plan):,} "
+            f"shares with fresh stops."
+        )
+    unprotected = [s for s in stop_plan if s.post_trade_shares > s.stop_shares_after]
+    for s in unprotected:
+        warnings.append(
+            f"{s.ticker}: {s.post_trade_shares - s.stop_shares_after} shares held "
+            f"after the trades have no trailing stop"
+        )
+
+    proposal = TradeProposal(
         trades=tuple(trades),
         turnover_notional=float(turnover_notional),
         turnover_pct_of_nav=float(turnover_pct),
@@ -505,7 +609,101 @@ def propose_trades(
         cash_after=float(cash_after),
         n_positions_after=int(positions_after),
         warnings=tuple(warnings),
+        stop_plan=stop_plan,
     )
+    violations = validate_long_only(proposal)
+    if violations:
+        raise LongOnlyViolation("; ".join(violations))
+    return proposal
+
+
+# ────────────────────────────────────────────────────────────────
+# Long-only: stop plan and invariant
+# ────────────────────────────────────────────────────────────────
+
+def plan_stops(snapshot: IBSnapshot, trades: list[Trade]) -> tuple[StopPlan, ...]:
+    """Reconcile trailing stops with the shares held after ``trades``.
+
+    For every ticker with a stop, a position or a trade: if the stops left in
+    place plus the stop a BUY / EXTEND will add exceed the post-trade shares,
+    cancel existing stops, smallest first, until they fit; then re-cover any
+    shares whose stop was cancelled with one fresh stop. Stops are never
+    cancelled when they already fit, so an EXTEND keeps its older stops and
+    their high-water marks.
+
+    Args:
+        snapshot: account state before the trades (positions and open orders).
+        trades: the proposal's trades.
+
+    Returns:
+        One :class:`StopPlan` per ticker, sorted by ticker.
+    """
+    held = {p.ticker: int(p.shares) for p in snapshot.long_positions}
+    post = dict(held)
+    new_stops: dict[str, int] = {}
+    for t in trades:
+        post[t.ticker] = max(int(t.target_shares), 0)
+        if t.action in (ACTION_BUY, ACTION_EXTEND) and t.delta_shares > 0:
+            new_stops[t.ticker] = new_stops.get(t.ticker, 0) + int(t.delta_shares)
+
+    stops: dict[str, list[OpenOrder]] = {}
+    for o in snapshot.open_trails:
+        stops.setdefault(o.ticker, []).append(o)
+
+    plans: list[StopPlan] = []
+    for ticker in sorted(set(post) | set(stops) | set(new_stops)):
+        existing = sorted(stops.get(ticker, []), key=lambda o: (o.open_qty, o.order_id))
+        post_shares = post.get(ticker, 0)
+        new_shares = new_stops.get(ticker, 0)
+        kept = sum(o.open_qty for o in existing)
+        cancel: list[OpenOrder] = []
+        for o in existing:
+            if kept + new_shares <= post_shares:
+                break
+            cancel.append(o)
+            kept -= o.open_qty
+        recover = max(post_shares - kept - new_shares, 0) if cancel else 0
+        plans.append(StopPlan(
+            ticker=ticker, current_shares=held.get(ticker, 0),
+            post_trade_shares=post_shares, existing_stops=tuple(existing),
+            cancel_orders=tuple(cancel), new_stop_shares=new_shares,
+            recover_stop_shares=recover,
+        ))
+    return tuple(plans)
+
+
+def validate_long_only(proposal: TradeProposal) -> list[str]:
+    """Check that executing ``proposal`` cannot leave the account short.
+
+    Pure arithmetic on the proposal, so execution can re-check it immediately
+    before sending without trusting how it was built.
+
+    Returns:
+        Human-readable violations; empty when the proposal is long-only.
+    """
+    out: list[str] = []
+    for t in proposal.trades:
+        if t.target_shares < 0:
+            out.append(f"{t.ticker}: target {t.target_shares} shares is short")
+        if t.action == ACTION_SELL and (t.delta_shares >= 0 or -t.delta_shares > t.current_shares):
+            out.append(f"{t.ticker}: SELL {-t.delta_shares} exceeds {t.current_shares} held")
+        if t.action == ACTION_COVER and not (
+            t.current_shares < 0 and t.target_shares == 0 and t.delta_shares == -t.current_shares
+        ):
+            out.append(f"{t.ticker}: COVER does not close the short exactly to flat")
+        if t.action in (ACTION_BUY, ACTION_EXTEND) and t.delta_shares <= 0:
+            out.append(f"{t.ticker}: {t.action} with non-positive quantity")
+    planned = {s.ticker: s for s in proposal.stop_plan}
+    for t in proposal.trades:
+        if t.ticker not in planned:
+            out.append(f"{t.ticker}: traded but missing from the stop plan")
+    for s in proposal.stop_plan:
+        if s.stop_shares_after > s.post_trade_shares:
+            out.append(
+                f"{s.ticker}: stops for {s.stop_shares_after} shares would exceed "
+                f"{s.post_trade_shares} held after the trades"
+            )
+    return out
 
 
 # ────────────────────────────────────────────────────────────────
@@ -594,4 +792,5 @@ def _empty_proposal(snapshot: IBSnapshot, cash_budget: float,
         cash_after=float(snapshot.cash) + float(cash_budget),
         n_positions_after=len(tuple(p for p in snapshot.long_positions)),
         warnings=warnings,
+        stop_plan=plan_stops(snapshot, []),
     )

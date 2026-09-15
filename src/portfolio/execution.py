@@ -20,8 +20,15 @@ Design:
   trade, one line per trailing-stop attachment.
 - **Trailing stops on BUY / EXTEND only.** For a BUY, TRAIL covers the
   full new position. For an EXTEND, TRAIL covers only the new shares —
-  existing TRAILs on the pre-existing position are not touched
-  (`_compute_trail_qty` design from `scripts/ib_execute_trades.py`).
+  existing TRAILs on the pre-existing position are not touched. A stop is
+  attached only when the buy was accepted.
+- **Long-only (2026-09-15).** Sells used to leave their stops in place, so
+  67 funds carried more stop shares than were held and three stops fired
+  into shorts. Now: the proposal's stop plan is re-validated before any
+  order; stops that would exceed post-trade holdings are cancelled FIRST,
+  each confirmed, by the API client that placed them; a sell whose stop
+  could not be cancelled is skipped; a sell that dies has its protection
+  restored; shorts are covered with no stop attached.
 - **Market orders.** For ETFs the spread is typically tight; the simple
   choice keeps the code auditable. Limit-order flavour is left as a
   future enhancement.
@@ -39,7 +46,7 @@ import time
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Callable, Optional, Protocol
 
 try:
     from src.utils.logging_config import get_logger
@@ -48,10 +55,11 @@ except ModuleNotFoundError:
     import logging
     logger = logging.getLogger(__name__)
 
+from src.portfolio.ib_state import OpenOrder
 from src.portfolio.policy import SmartBetaPolicy
 from src.portfolio.proposal import (
-    ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
-    Trade, TradeProposal,
+    ACTION_BUY, ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
+    LongOnlyViolation, Trade, TradeProposal, validate_long_only,
 )
 
 
@@ -63,6 +71,17 @@ DEFAULT_AUDIT_DIR = (
 # an acknowledgement. Kept short so a fail-fast is possible on a bad
 # connection.
 _ACK_WAIT_SEC = 2.0
+# Polls of the order status after a cancel request, each ``ack_wait_sec`` apart,
+# before the cancel is declared unconfirmed and the ticker's sells are blocked.
+_CANCEL_POLLS = 5
+
+# Sells raise cash, covers close shorts, then buys redeploy.
+_ACTION_ORDER = {ACTION_SELL: 0, ACTION_COVER: 1, ACTION_EXTEND: 2, ACTION_BUY: 3}
+# Placement statuses meaning the order will never execute.
+_DEAD_STATUSES = frozenset({"ERROR", "Inactive", "Cancelled", "ApiCancelled"})
+# Statuses confirming a stop cancel (DRY_RUN stands in for a confirmed cancel).
+_CANCEL_OK = frozenset({"Cancelled", "ApiCancelled", "DRY_RUN"})
+_ORDER_OK = frozenset({"Filled", "Submitted", "PreSubmitted", "DRY_RUN"})
 
 
 # ────────────────────────────────────────────────────────────────
@@ -117,17 +136,19 @@ class ExecutionReceipt:
     trail_results: tuple[OrderResult, ...]
     errors: tuple[str, ...] = field(default_factory=tuple)
     audit_log_path: Optional[str] = None
+    cancel_results: tuple[OrderResult, ...] = field(default_factory=tuple)
 
     @property
     def n_ok(self) -> int:
-        return sum(
+        orders = sum(
             1 for r in list(self.results) + list(self.trail_results)
-            if r.status in ("Filled", "Submitted", "PreSubmitted", "DRY_RUN")
+            if r.status in _ORDER_OK
         )
+        return orders + sum(1 for r in self.cancel_results if r.status in _CANCEL_OK)
 
     @property
     def n_failed(self) -> int:
-        total = len(self.results) + len(self.trail_results)
+        total = len(self.results) + len(self.trail_results) + len(self.cancel_results)
         return total - self.n_ok
 
 
@@ -159,8 +180,15 @@ def execute_proposal(
     attach_trailing_stops: bool = True,
     ack_wait_sec: float = _ACK_WAIT_SEC,
     progress_callback: Optional[callable] = None,
+    client_connector: Optional[Callable[[int], IBExecutor]] = None,
 ) -> ExecutionReceipt:
     """Walk the proposal, place orders, attach trailing stops, log everything.
+
+    Phases: (1) cancel the stops the proposal's stop plan marks for
+    cancellation, each confirmed; (2) market orders — sells, covers, extends,
+    buys — with a stop after each accepted buy; (3) restore protection where a
+    sell died or a cancel only partly succeeded; (4) re-cover shares whose stop
+    was cancelled.
 
     Args:
         proposal: the ground-truth trade blotter from `propose_trades`.
@@ -174,16 +202,30 @@ def execute_proposal(
             a TRAIL order covering the new shares.
         ack_wait_sec: seconds to sleep after each order to allow IB to
             report an ack.
+        client_connector: returns a write connection for an API client id.
+            Needed to cancel stops placed by other client ids; defaults to
+            ``ib`` for every id, which can cancel only ``ib``'s own orders.
 
     Returns:
         ExecutionReceipt with per-trade results.
 
+    Raises:
+        ValueError: live mode without an IB client.
+        LongOnlyViolation: the proposal could leave the account short. Raised
+            before any order is cancelled or placed.
+
     Never raises on individual order failure — errors are captured and
-    the walk continues. Only raises for setup issues (missing IB when
-    not dry-run).
+    the walk continues.
     """
     if not dry_run and ib is None:
         raise ValueError("ib client is required when dry_run=False")
+    violations = validate_long_only(proposal)
+    if violations:
+        raise LongOnlyViolation(
+            "refusing to execute — the proposal could leave the account short: "
+            + "; ".join(violations)
+        )
+    connector = client_connector or (lambda _client_id: ib)
 
     audit_dir.mkdir(parents=True, exist_ok=True)
     audit_path = audit_dir / f"execution_{datetime.utcnow():%Y%m%d_%H%M%S}.jsonl"
@@ -192,60 +234,104 @@ def execute_proposal(
     started_at = _now_iso()
     results: list[OrderResult] = []
     trail_results: list[OrderResult] = []
+    cancel_results: list[OrderResult] = []
     errors: list[str] = []
 
+    actioned = sorted(proposal.trades, key=lambda t: _ACTION_ORDER[t.action])
+    plans = {s.ticker: s for s in proposal.stop_plan}
+    cancels = [(s, o) for s in proposal.stop_plan for o in s.cancel_orders]
+    total_steps = (
+        len(cancels) + len(actioned)
+        + sum(1 for t in actioned if attach_trailing_stops and _compute_trail_qty(t) > 0)
+        + sum(1 for s in proposal.stop_plan if attach_trailing_stops and s.recover_stop_shares > 0)
+    )
+    step = 0
+
+    def _progress(message: str) -> None:
+        nonlocal step
+        step += 1
+        if progress_callback:
+            try:
+                progress_callback(step, total_steps, message)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"progress callback raised: {exc}")
+
+    def _trail(ticker: str, shares: int, why: str) -> None:
+        _progress(f"TRAIL {shares} {ticker} @ {policy.trailing_stop_pct:.0%}{why}")
+        trail = _place_trailing_stop(
+            ticker=ticker, shares=shares, trail_pct=policy.trailing_stop_pct,
+            ib=ib, dry_run=dry_run, ack_wait_sec=ack_wait_sec,
+        )
+        trail_results.append(trail)
+        _write_audit(audit_log_fh, trail, None)
+
     try:
-        # Order: SELLs first (raise cash), then EXTENDs (redeploy), then
-        # BUYs (fresh positions). This is the natural ordering for a
-        # rebalance and matches the operator's usual manual walk.
-        actioned = sorted(
-            proposal.trades,
-            key=lambda t: {ACTION_SELL: 0, ACTION_EXTEND: 1, ACTION_BUY: 2}[t.action],
-        )
+        # 1. Cancel stops that would exceed post-trade holdings, before any sell.
+        cancelled_qty: dict[str, int] = {}
+        blocked: set[str] = set()
+        for plan, order in cancels:
+            _progress(f"CANCEL stop {order.open_qty} {plan.ticker}")
+            result = _cancel_stop(plan.ticker, order, connector, dry_run, ack_wait_sec)
+            cancel_results.append(result)
+            _write_audit(audit_log_fh, result, None)
+            if result.status in _CANCEL_OK:
+                cancelled_qty[plan.ticker] = cancelled_qty.get(plan.ticker, 0) + order.open_qty
+            else:
+                blocked.add(plan.ticker)
+                errors.append(
+                    f"{plan.ticker}: {result.message} — sells of {plan.ticker} skipped"
+                )
 
-        total_steps = len(actioned) + sum(
-            1 for t in actioned
-            if attach_trailing_stops and t.delta_shares > 0
-        )
-        step = 0
-
+        # 2. Market orders. SELLs, then COVERs, EXTENDs, BUYs.
+        restored: set[str] = set()
         for trade in actioned:
-            step += 1
-            if progress_callback:
-                try:
-                    progress_callback(
-                        step, total_steps,
-                        f"{trade.action} {abs(trade.delta_shares)} {trade.ticker}",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+            _progress(f"{trade.action} {abs(trade.delta_shares)} {trade.ticker}")
+            if trade.ticker in blocked and trade.delta_shares < 0:
+                result = _error_result(
+                    trade.ticker, trade.action, "MKT", abs(trade.delta_shares),
+                    "skipped: an existing stop could not be cancelled, so selling "
+                    "could leave stops larger than the shares held",
+                )
+                results.append(result)
+                _write_audit(audit_log_fh, result, trade)
+                continue
 
             result = _place_market_trade(trade, ib, dry_run, ack_wait_sec)
             results.append(result)
             _write_audit(audit_log_fh, result, trade)
+            plan = plans[trade.ticker]
 
-            if attach_trailing_stops and trade.delta_shares > 0:
-                trail_qty = _compute_trail_qty(trade)
-                if trail_qty <= 0:
-                    continue
-                step += 1
-                if progress_callback:
-                    try:
-                        progress_callback(
-                            step, total_steps,
-                            f"TRAIL {trail_qty} {trade.ticker} @ "
-                            f"{policy.trailing_stop_pct:.0%}",
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                trail = _place_trailing_stop(
-                    ticker=trade.ticker,
-                    shares=trail_qty,
-                    trail_pct=policy.trailing_stop_pct,
-                    ib=ib, dry_run=dry_run, ack_wait_sec=ack_wait_sec,
+            if (trade.action == ACTION_SELL and result.status in _DEAD_STATUSES
+                    and cancelled_qty.get(trade.ticker)):
+                # The sale did not happen but its stops were cancelled:
+                # put the shares still held back under a stop.
+                restore = plan.current_shares - (
+                    plan.existing_stop_shares - cancelled_qty[trade.ticker]
                 )
-                trail_results.append(trail)
-                _write_audit(audit_log_fh, trail, None)
+                if attach_trailing_stops and restore > 0:
+                    _trail(trade.ticker, restore, " (sell failed — restoring protection)")
+                restored.add(trade.ticker)
+                continue
+
+            if (attach_trailing_stops and result.status not in _DEAD_STATUSES
+                    and _compute_trail_qty(trade) > 0):
+                _trail(trade.ticker, _compute_trail_qty(trade), "")
+
+        # 3. Blocked tickers: restore shares a partial cancel left without a stop.
+        for ticker in sorted(blocked):
+            plan = plans[ticker]
+            restore = plan.current_shares - (
+                plan.existing_stop_shares - cancelled_qty.get(ticker, 0)
+            )
+            if attach_trailing_stops and cancelled_qty.get(ticker) and restore > 0:
+                _trail(ticker, restore, " (cancel incomplete — restoring protection)")
+            restored.add(ticker)
+
+        # 4. Re-cover shares whose stop was cancelled to fit the new holding.
+        for plan in proposal.stop_plan:
+            if (attach_trailing_stops and plan.recover_stop_shares > 0
+                    and plan.ticker not in restored):
+                _trail(plan.ticker, plan.recover_stop_shares, " (re-cover after resize)")
 
     except Exception as exc:  # noqa: BLE001
         errors.append(f"execute_proposal: unexpected error: {exc}")
@@ -263,6 +349,7 @@ def execute_proposal(
         trail_results=tuple(trail_results),
         errors=tuple(errors),
         audit_log_path=str(audit_path),
+        cancel_results=tuple(cancel_results),
     )
 
 
@@ -371,17 +458,108 @@ def _place_trailing_stop(ticker: str, shares: int, trail_pct: float,
 def _compute_trail_qty(trade: Trade) -> int:
     """Number of shares the new TRAIL should cover.
 
-    Design decision from `scripts/ib_execute_trades.py`: for an EXTEND,
-    the new TRAIL covers only the new shares — existing TRAILs on the
-    prior position are NOT cancelled or rebased.
+    For an EXTEND the new TRAIL covers only the new shares — existing TRAILs
+    on the prior position are not cancelled or rebased unless the stop plan
+    says they exceed the holding.
 
     - BUY (fresh): cover the full new position (delta = target).
     - EXTEND: cover only the delta shares.
     - SELL: never — no TRAIL is placed on a reducing trade.
+    - COVER: never — covering a short ends flat, with nothing to protect.
     """
-    if trade.delta_shares <= 0:
+    if trade.action not in (ACTION_BUY, ACTION_EXTEND) or trade.delta_shares <= 0:
         return 0
     return int(trade.delta_shares)
+
+
+def _cancel_stop(
+    ticker: str,
+    order: OpenOrder,
+    connector: Callable[[int], IBExecutor],
+    dry_run: bool,
+    ack_wait_sec: float,
+    max_polls: int = _CANCEL_POLLS,
+) -> OrderResult:
+    """Cancel one existing TRAIL SELL and confirm IB reports it cancelled.
+
+    IB lets an API client cancel only the orders it placed, so the cancel is
+    sent on a connection for ``order.client_id`` and matched on ``perm_id``.
+
+    Returns:
+        OrderResult with ``order_kind="CANCEL"``; status ``Cancelled`` /
+        ``ApiCancelled`` when confirmed, ``DRY_RUN`` in dry-run, else ``ERROR``.
+    """
+    shares = order.open_qty
+    label = (f"CANCEL TRAIL SELL {shares} {ticker} "
+             f"(permId {order.perm_id}, client {order.client_id})")
+
+    def _result(status: str, message: str) -> OrderResult:
+        return OrderResult(
+            ticker=ticker, action="CANCEL", order_kind="CANCEL", shares=shares,
+            limit_or_trail_pct=order.trailing_percent, order_id=order.order_id,
+            status=status, message=message, timestamp=_now_iso(),
+        )
+
+    if dry_run:
+        return _result("DRY_RUN", f"DRY_RUN {label}")
+    try:
+        client = connector(order.client_id)
+        working = client.reqOpenOrders()
+    except Exception as exc:  # noqa: BLE001
+        return _result("ERROR", f"{label}: could not reach client {order.client_id}: {exc}")
+    match = next(
+        (t for t in working if getattr(t.order, "permId", None) == order.perm_id), None,
+    )
+    if match is None:
+        return _result("ERROR", f"{label}: not found among client "
+                                f"{order.client_id}'s open orders")
+    try:
+        client.cancelOrder(match.order)
+    except Exception as exc:  # noqa: BLE001
+        return _result("ERROR", f"{label}: cancelOrder failed: {exc}")
+    status = ""
+    for _ in range(max_polls):
+        client.sleep(ack_wait_sec)
+        status = match.orderStatus.status
+        if status in ("Cancelled", "ApiCancelled"):
+            return _result(status, label)
+    return _result("ERROR", f"{label}: IB status {status!r} after cancel request")
+
+
+class ClientConnector:
+    """Write connections to IB Gateway, one per API client id, opened on demand.
+
+    Stops on this account were placed over time by several client ids, and IB
+    lets a client cancel only its own orders. Pass an instance as
+    ``execute_proposal(client_connector=...)`` and call :meth:`close` after.
+    """
+
+    def __init__(self, host: str, port: int, primary=None,
+                 primary_client_id: Optional[int] = None, timeout: int = 10) -> None:
+        self.host, self.port, self.timeout = host, port, timeout
+        self._connections: dict[int, object] = {}
+        self._opened: set[int] = set()
+        if primary is not None and primary_client_id is not None:
+            self._connections[primary_client_id] = primary
+
+    def __call__(self, client_id: int):
+        if client_id not in self._connections:
+            from ib_insync import IB
+            conn = IB()
+            conn.connect(self.host, self.port, clientId=client_id,
+                         readonly=False, timeout=self.timeout)
+            self._connections[client_id] = conn
+            self._opened.add(client_id)
+        return self._connections[client_id]
+
+    def close(self) -> None:
+        """Disconnect every connection this connector opened (not the primary)."""
+        for client_id in sorted(self._opened):
+            try:
+                self._connections.pop(client_id).disconnect()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"ClientConnector: disconnect of client {client_id} raised: {exc}")
+        self._opened.clear()
 
 
 # ────────────────────────────────────────────────────────────────
@@ -550,6 +728,7 @@ def load_receipt_from_audit(path: Path) -> ExecutionReceipt:
     known = {f.name for f in fields(OrderResult)}
     results: list[OrderResult] = []
     trails: list[OrderResult] = []
+    cancels: list[OrderResult] = []
     with path.open(encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -557,8 +736,13 @@ def load_receipt_from_audit(path: Path) -> ExecutionReceipt:
                 continue
             d = json.loads(line)
             r = OrderResult(**{k: v for k, v in d.items() if k in known})
-            (trails if r.order_kind == "TRAIL" else results).append(r)
-    all_rows = results + trails
+            if r.order_kind == "TRAIL":
+                trails.append(r)
+            elif r.order_kind == "CANCEL":
+                cancels.append(r)
+            else:
+                results.append(r)
+    all_rows = results + trails + cancels
     timestamps = sorted(r.timestamp for r in all_rows) if all_rows else []
     return ExecutionReceipt(
         started_at=timestamps[0] if timestamps else "",
@@ -568,6 +752,7 @@ def load_receipt_from_audit(path: Path) -> ExecutionReceipt:
         results=tuple(results),
         trail_results=tuple(trails),
         audit_log_path=str(path),
+        cancel_results=tuple(cancels),
     )
 
 

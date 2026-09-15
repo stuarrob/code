@@ -44,7 +44,7 @@ from src.portfolio.pipeline import (
 )
 from src.portfolio.policy import DEFAULT_POLICY_PATH, load_policy
 from src.portfolio.proposal import (
-    ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
+    ACTION_BUY, ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
     propose_trades,
 )
 from src.portfolio.explain import (
@@ -55,6 +55,7 @@ from src.portfolio.explain import (
 )
 from src.portfolio.execution import (
     DEFAULT_AUDIT_DIR,
+    ClientConnector,
     enrich_receipt_with_fills,
     execute_proposal,
     retry_cancelled_market_orders,
@@ -1289,22 +1290,18 @@ with tab_send:
         # ────────────────────────────────────────────────────
         # Pre-flight: existing TRAILs on tickers being SOLD
         # ────────────────────────────────────────────────────
-        held_trail_tickers = snap.tickers_with_open_trail
-        selling_tickers = {
-            t.ticker for t in proposal.trades
-            if t.action in ("SELL",)
-        }
-        conflicting = held_trail_tickers & selling_tickers
-        if conflicting:
-            st.warning(
-                f"⚠️ **{len(conflicting)} tickers being SOLD still have "
-                f"existing TRAIL orders visible in your snapshot:** "
-                f"{', '.join(sorted(conflicting))}. IB will process the "
-                f"MARKET SELL immediately; when the leftover TRAIL later "
-                f"triggers there may be no position to sell (safe) OR a "
-                f"short may open if IB does not check. **Recommendation:** "
-                f"cancel these TRAILs manually in IB Gateway before Apply, "
-                f"or verify each ticker's exposure after execution."
+        # Long-only (2026-09-15): the proposal's stop plan cancels every stop
+        # that would exceed the shares held after the trades, before any sell,
+        # and covers any short. Execution refuses a proposal that breaks this.
+        _n_cancel = sum(len(s.cancel_orders) for s in proposal.stop_plan)
+        _n_recover = sum(s.recover_stop_shares for s in proposal.stop_plan)
+        _n_cover = sum(1 for t in proposal.trades if t.action == ACTION_COVER)
+        if _n_cancel or _n_cover:
+            st.info(
+                f"🛡️ **Long-only stop plan:** cancel **{_n_cancel}** trailing stop(s) "
+                f"that would exceed shares held after the trades (cancelled first, "
+                f"by the client that placed them), re-cover **{_n_recover:,}** shares "
+                f"with fresh stops, and cover **{_n_cover}** short position(s)."
             )
 
         # ────────────────────────────────────────────────────
@@ -1329,7 +1326,8 @@ with tab_send:
 
         dry_receipt = st.session_state.get("dry_receipt")
         if dry_receipt is not None:
-            all_orders = list(dry_receipt.results) + list(dry_receipt.trail_results)
+            all_orders = (list(dry_receipt.cancel_results) + list(dry_receipt.results)
+                          + list(dry_receipt.trail_results))
             preview_df = pd.DataFrame([
                 {
                     "Ticker": r.ticker, "Action": r.action,
@@ -1344,6 +1342,7 @@ with tab_send:
             ])
             st.dataframe(preview_df, hide_index=True, use_container_width=True)
             st.caption(
+                f"{len(dry_receipt.cancel_results)} stop cancellations (sent first) + "
                 f"{len(dry_receipt.results)} market orders + "
                 f"{len(dry_receipt.trail_results)} trailing stops. "
                 f"Audit log written to `{dry_receipt.audit_log_path}`."
@@ -1475,12 +1474,17 @@ with tab_send:
                             progress.progress(min(step / max(total, 1), 1.0))
                             label.markdown(f"`{step}/{total}` — {msg}")
 
+                        connector = ClientConnector(
+                            DEFAULT_IB_HOST, DEFAULT_IB_PORT,
+                            primary=ib, primary_client_id=cid,
+                        )
                         try:
                             receipt = execute_proposal(
                                 proposal=proposal, policy=policy,
                                 ib=ib, dry_run=False,
                                 audit_dir=DEFAULT_AUDIT_DIR,
                                 progress_callback=_cb,
+                                client_connector=connector,
                             )
                             st.session_state["execution_receipt"] = receipt
                             st.session_state["pre_execution_snapshot"] = snap
@@ -1500,6 +1504,7 @@ with tab_send:
                                 state="error",
                             )
                         finally:
+                            connector.close()
                             try:
                                 ib.disconnect()
                             except Exception:

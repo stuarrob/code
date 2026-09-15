@@ -76,6 +76,21 @@ def _trade(ticker: str, action: str, delta: int, price: float = 100.0,
 
 
 def _proposal(trades) -> TradeProposal:
+    """Proposal with the stop plan execution now requires (no existing stops)."""
+    from src.portfolio.ib_state import IBSnapshot, Position
+    from src.portfolio.proposal import plan_stops
+
+    held = tuple(
+        Position(ticker=t.ticker, conid=0, shares=t.current_shares, avg_cost=t.market_price,
+                 market_price=t.market_price, market_value=t.current_shares * t.market_price,
+                 unrealized_pnl=0.0, daily_pnl=0.0)
+        for t in trades if t.current_shares > 0
+    )
+    snap = IBSnapshot(account="T", timestamp=datetime(2026, 9, 15), nav=100_000, cash=50_000,
+                      buying_power=50_000, gross_position_value=50_000,
+                      realized_pnl_reported=0.0, unrealized_pnl_reported=0.0, daily_pnl=0.0,
+                      excess_liquidity=50_000, available_funds=50_000, maint_margin=0.0,
+                      init_margin=0.0, positions=held, open_orders=tuple())
     total = sum(t.delta_notional for t in trades)
     return TradeProposal(
         trades=tuple(trades),
@@ -85,6 +100,7 @@ def _proposal(trades) -> TradeProposal:
         investable_nav=100_000, cash_after=50_000,
         n_positions_after=len(trades),
         warnings=tuple(),
+        stop_plan=plan_stops(snap, list(trades)),
     )
 
 

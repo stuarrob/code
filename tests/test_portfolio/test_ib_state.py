@@ -411,3 +411,22 @@ def test_load_nav_history_round_trip(tmp_path):
     hist = load_nav_history(path=path)
     assert len(hist) == 1
     assert hist["nav"].iloc[0] == 500_000
+
+
+@pytest.mark.unit
+def test_snapshot_sees_stops_placed_by_other_clients():
+    """Regression 2026-09-15: a fresh connection's openTrades() is empty until
+    reqAllOpenOrders() loads the account-wide list. The snapshot reported 0 stops
+    while 121 were live, so stops left behind by sells were invisible."""
+    stop = _fake_open_trade("SCHF", "SELL", "TRAIL", 763, trailing_percent=10.0,
+                            status="PreSubmitted", order_id=64)
+    stop.order.permId, stop.order.clientId = 2047120996, 22
+    ib = _make_fake_ib()
+    ib.openTrades.return_value = []
+    ib.reqAllOpenOrders.side_effect = lambda: setattr(ib.openTrades, "return_value", [stop])
+
+    snap = fetch_snapshot(ib)
+
+    ib.reqAllOpenOrders.assert_called_once()
+    (trail,) = snap.open_trails
+    assert (trail.ticker, trail.open_qty, trail.perm_id, trail.client_id) == ("SCHF", 763, 2047120996, 22)
