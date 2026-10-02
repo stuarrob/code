@@ -248,7 +248,7 @@ def propose_trades(
     investable_nav = float(snapshot.nav) + float(cash_budget) - float(policy.cash_reserve)
     if investable_nav <= 0:
         return _empty_proposal(
-            snapshot, cash_budget, warnings=(
+            snapshot, cash_budget, keep_stops=policy.trailing_stop_pct > 0, warnings=(
                 f"Investable NAV ({investable_nav:.2f}) after reserve "
                 f"({policy.cash_reserve}) is not positive — no trades proposed.",
             ),
@@ -584,7 +584,7 @@ def propose_trades(
         current_nav=snapshot.nav, investable_nav=investable_nav,
     ) if factor_scores is not None and not factor_scores.empty else ()
 
-    stop_plan = plan_stops(snapshot, trades)
+    stop_plan = plan_stops(snapshot, trades, keep_stops=policy.trailing_stop_pct > 0)
     n_cancel = sum(len(s.cancel_orders) for s in stop_plan)
     if n_cancel:
         warnings.append(
@@ -592,7 +592,8 @@ def propose_trades(
             f"after the trades; re-cover {sum(s.recover_stop_shares for s in stop_plan):,} "
             f"shares with fresh stops."
         )
-    unprotected = [s for s in stop_plan if s.post_trade_shares > s.stop_shares_after]
+    unprotected = [s for s in stop_plan if s.post_trade_shares > s.stop_shares_after] \
+        if policy.trailing_stop_pct > 0 else []
     for s in unprotected:
         warnings.append(
             f"{s.ticker}: {s.post_trade_shares - s.stop_shares_after} shares held "
@@ -621,8 +622,14 @@ def propose_trades(
 # Long-only: stop plan and invariant
 # ────────────────────────────────────────────────────────────────
 
-def plan_stops(snapshot: IBSnapshot, trades: list[Trade]) -> tuple[StopPlan, ...]:
+def plan_stops(
+    snapshot: IBSnapshot, trades: list[Trade], keep_stops: bool = True,
+) -> tuple[StopPlan, ...]:
     """Reconcile trailing stops with the shares held after ``trades``.
+
+    With ``keep_stops=False`` (policy has no trailing stop) every existing stop
+    is cancelled and nothing is re-covered; the account carries no resting
+    orders at all.
 
     For every ticker with a stop, a position or a trade: if the stops left in
     place plus the stop a BUY / EXTEND will add exceed the post-trade shares,
@@ -634,6 +641,7 @@ def plan_stops(snapshot: IBSnapshot, trades: list[Trade]) -> tuple[StopPlan, ...
     Args:
         snapshot: account state before the trades (positions and open orders).
         trades: the proposal's trades.
+        keep_stops: False retires the stop entirely.
 
     Returns:
         One :class:`StopPlan` per ticker, sorted by ticker.
@@ -654,15 +662,15 @@ def plan_stops(snapshot: IBSnapshot, trades: list[Trade]) -> tuple[StopPlan, ...
     for ticker in sorted(set(post) | set(stops) | set(new_stops)):
         existing = sorted(stops.get(ticker, []), key=lambda o: (o.open_qty, o.order_id))
         post_shares = post.get(ticker, 0)
-        new_shares = new_stops.get(ticker, 0)
+        new_shares = new_stops.get(ticker, 0) if keep_stops else 0
         kept = sum(o.open_qty for o in existing)
         cancel: list[OpenOrder] = []
         for o in existing:
-            if kept + new_shares <= post_shares:
+            if keep_stops and kept + new_shares <= post_shares:
                 break
             cancel.append(o)
             kept -= o.open_qty
-        recover = max(post_shares - kept - new_shares, 0) if cancel else 0
+        recover = max(post_shares - kept - new_shares, 0) if (cancel and keep_stops) else 0
         plans.append(StopPlan(
             ticker=ticker, current_shares=held.get(ticker, 0),
             post_trade_shares=post_shares, existing_stops=tuple(existing),
@@ -781,7 +789,7 @@ def _weighted_mean(weights: pd.Series, scores: pd.Series) -> float:
 
 
 def _empty_proposal(snapshot: IBSnapshot, cash_budget: float,
-                     warnings: tuple[str, ...]) -> TradeProposal:
+                     warnings: tuple[str, ...], keep_stops: bool = True) -> TradeProposal:
     return TradeProposal(
         trades=tuple(),
         turnover_notional=0.0,
@@ -792,5 +800,5 @@ def _empty_proposal(snapshot: IBSnapshot, cash_budget: float,
         cash_after=float(snapshot.cash) + float(cash_budget),
         n_positions_after=len(tuple(p for p in snapshot.long_positions)),
         warnings=warnings,
-        stop_plan=plan_stops(snapshot, []),
+        stop_plan=plan_stops(snapshot, [], keep_stops=keep_stops),
     )

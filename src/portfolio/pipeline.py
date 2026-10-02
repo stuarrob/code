@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -58,6 +58,7 @@ _MAX_STALE_TICKER_PCT = 5.0
 # src.data_collection.fmp_prices. Kept as a tuple because the claims audit
 # drives the basis guard over every panel the loader can pick.
 _ADJUSTED_FILENAME = "etf_prices_adjusted.parquet"
+_DOLLAR_VOLUME_FILENAME = "etf_dollar_volume.parquet"
 _PROCESSED_FILENAMES = (_ADJUSTED_FILENAME,)
 
 # Basis assertion. A real ETF's worst honest session is about -20% (March
@@ -219,6 +220,20 @@ def collect_prices(
         n_tickers=prices.shape[1],
         excluded_stale=excluded_stale,
     )
+
+
+def load_dollar_volume(processed_dir: Path) -> pd.DataFrame:
+    """The dollar-volume panel written beside the price panel by the FMP refresh.
+
+    Raises:
+        FileNotFoundError: if the refresh has not produced it yet.
+    """
+    path = Path(processed_dir) / _DOLLAR_VOLUME_FILENAME
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No dollar-volume panel at {path}. Refresh prices from FMP in the app (Step 2)."
+        )
+    return pd.read_parquet(path)
 
 
 def _resolve_cached_prices(processed_dir: Path) -> Path:
@@ -444,6 +459,7 @@ def score_factors(
     expense_ratios: Optional[pd.Series] = None,
     dividend_yields: Optional[pd.Series] = None,
     use_curated: bool = True,
+    universe: Optional[Sequence[str]] = None,
 ) -> ScoringResult:
     """Compute per-factor scores + weighted-geometric-mean integration.
 
@@ -467,11 +483,19 @@ def score_factors(
             yield as a decimal, e.g. 0.025 for 2.5%). When present the
             value factor uses the yield + expense-ratio blend.
 
+        universe: explicit list of eligible tickers (the rules universe from
+            :func:`src.data_collection.universe.select_universe`). When given,
+            scoring is restricted to it and ``use_curated`` is ignored; the
+            leverage ticker filter and the hygiene screen still run.
+
     Returns:
         :class:`ScoringResult` with combined scores, per-factor
         breakdown, the *actually used* weights, and the surviving
         universe.
     """
+    if universe is not None:
+        prices = prices[[t for t in universe if t in prices.columns]]
+        use_curated = False
     all_tickers = prices.columns.tolist()
     # Full smart-beta universe screen: leverage/inverse + commodity + currency
     # + volatility products. Matches the operator's design intent stated

@@ -35,7 +35,7 @@ def _policy() -> SmartBetaPolicy:
         factor_weights=FactorWeights(0.35, 0.30, 0.20, 0.15),
         factor_lookbacks=FactorLookbacks(252, 21, 252, 252, 60),
         rebalance_frequency="bimonthly", drift_threshold=0.05,
-        entry_stop_loss_pct=0.12, trailing_stop_pct=0.10,
+        trailing_stop_pct=0.10,
         cash_reserve=0.0, risk_aversion=1.0,
     )
 
@@ -242,3 +242,38 @@ def test_refuses_to_send_a_proposal_that_could_go_short(tmp_path):
     with pytest.raises(LongOnlyViolation, match="refusing to execute"):
         _live(proposal, ib, tmp_path)
     assert ib.events == []
+
+
+# ── Stop retired (operator decision 2026-09-15) ──────────────────
+
+def _no_stop_policy() -> SmartBetaPolicy:
+    import dataclasses
+    return dataclasses.replace(_policy(), trailing_stop_pct=0.0)
+
+
+def test_no_stop_policy_cancels_every_existing_stop_and_attaches_none(tmp_path):
+    """With trailing_stop_pct = 0 the account carries no resting orders: existing
+    stops are cancelled first and no TRAIL follows a buy."""
+    snap = _snap([_pos("VTV", 100), _pos("SCHD", 50)], [_stop("VTV", 100, 1), _stop("SCHD", 50, 2)])
+    proposal = propose_trades(snap, pd.Series({"VTV": 0.6, "SCHD": 0.0}), 0.0, _no_stop_policy())
+    cancels = sorted(o.perm_id for s in proposal.stop_plan for o in s.cancel_orders)
+    assert cancels == [1, 2]
+    assert all(s.recover_stop_shares == 0 and s.new_stop_shares == 0 for s in proposal.stop_plan)
+    assert not any("no trailing stop" in w for w in proposal.warnings)
+    ib = StubIB(working=[1, 2])
+    execute_proposal(proposal, _no_stop_policy(), ib=ib, dry_run=False, audit_dir=tmp_path, ack_wait_sec=0.0)
+    assert [e for e in ib.events if e[0] == "cancel"] == [("cancel", 2), ("cancel", 1)]  # by ticker
+    assert ib.events.index(("cancel", 2)) < ib.events.index(("place", "SCHD", "SELL", 50, "MKT"))
+    assert not [e for e in ib.events if e[0] == "place" and e[4] == "TRAIL"]
+    assert ("place", "SCHD", "SELL", 50, "MKT") in ib.events
+
+
+def test_no_stop_policy_buy_gets_no_trail(tmp_path):
+    snap = _snap([_pos("VTV", 100)], [])
+    trades = [_trade("VTV", ACTION_EXTEND, 100, 20)]
+    proposal = propose_trades(snap, pd.Series(dtype=float), 0.0, _no_stop_policy())
+    object.__setattr__(proposal, "trades", tuple(trades))
+    object.__setattr__(proposal, "stop_plan", plan_stops(snap, trades, keep_stops=False))
+    ib = StubIB()
+    execute_proposal(proposal, _no_stop_policy(), ib=ib, dry_run=False, audit_dir=tmp_path, ack_wait_sec=0.0)
+    assert ib.events == [("place", "VTV", "BUY", 20, "MKT")]

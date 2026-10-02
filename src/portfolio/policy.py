@@ -70,6 +70,34 @@ class FactorLookbacks:
 
 
 @dataclass(frozen=True)
+class UniversePolicy:
+    """How the investable universe is chosen (see src/data_collection/universe.py).
+
+    Attributes:
+        source: ``"rules"`` (screens on the full FMP universe, the live choice
+            since 2026-09-15) or ``"curated"`` (the hand-written list).
+        min_history_days: trading days of adjusted closes required.
+        max_stale_days: trading days since the last print allowed.
+        min_dollar_volume: 63-day median dollar volume required, USD/day.
+        max_expense_ratio: expense ratio ceiling, decimal (0.0075 = 75 bps).
+    """
+
+    source: Literal["rules", "curated"] = "rules"
+    min_history_days: int = 252
+    max_stale_days: int = 7
+    min_dollar_volume: float = 1_000_000.0
+    max_expense_ratio: float = 0.0075
+
+    def __post_init__(self) -> None:
+        if self.source not in ("rules", "curated"):
+            raise ValueError(f"universe.source must be 'rules' or 'curated' (got {self.source!r})")
+        if self.min_history_days < 1 or self.max_stale_days < 1:
+            raise ValueError("universe history and staleness windows must be positive")
+        if self.min_dollar_volume < 0 or not 0.0 < self.max_expense_ratio < 1.0:
+            raise ValueError("universe liquidity and fee screens are out of range")
+
+
+@dataclass(frozen=True)
 class SmartBetaPolicy:
     """ETF smart-beta policy — the applet's tunable knob set.
 
@@ -82,11 +110,14 @@ class SmartBetaPolicy:
         factor_weights: Blend across the four factors.
         rebalance_frequency: Cadence for scheduled rebalances.
         drift_threshold: Fractional deviation that triggers a rebalance.
-        entry_stop_loss_pct: Initial stop distance from entry (0.12 = 12%).
-        trailing_stop_pct: Trailing stop distance from high (0.10 = 10%).
+        trailing_stop_pct: Trailing stop distance from high (0.10 = 10%). Zero
+            means no stop: none is attached to buys and every existing stop is
+            cancelled at the next run (live since 2026-09-15 — the 10% GTC trail
+            cost 3.4-3.6pp/yr in every universe and window tested).
         cash_reserve: Minimum USD cash to keep unallocated.
         risk_aversion: MVO risk-aversion parameter.
         factor_lookbacks: Per-factor trading-day windows.
+        universe: How the investable universe is chosen.
     """
 
     name: str
@@ -97,11 +128,11 @@ class SmartBetaPolicy:
     factor_weights: FactorWeights
     rebalance_frequency: RebalanceFrequency
     drift_threshold: float
-    entry_stop_loss_pct: float
     trailing_stop_pct: float
     cash_reserve: float
     risk_aversion: float
     factor_lookbacks: FactorLookbacks = field(default_factory=FactorLookbacks)
+    universe: UniversePolicy = field(default_factory=UniversePolicy)
 
     def __post_init__(self) -> None:
         if self.num_positions < 1:
@@ -116,13 +147,10 @@ class SmartBetaPolicy:
                 f"Infeasible sizing: {self.num_positions} positions * "
                 f"min_weight {self.min_weight} exceeds 1.0"
             )
-        for name, value in [
-            ("drift_threshold", self.drift_threshold),
-            ("entry_stop_loss_pct", self.entry_stop_loss_pct),
-            ("trailing_stop_pct", self.trailing_stop_pct),
-        ]:
-            if not 0.0 < value < 1.0:
-                raise ValueError(f"{name} must be in (0, 1) (got {value})")
+        if not 0.0 < self.drift_threshold < 1.0:
+            raise ValueError(f"drift_threshold must be in (0, 1) (got {self.drift_threshold})")
+        if not 0.0 <= self.trailing_stop_pct < 1.0:
+            raise ValueError(f"trailing_stop_pct must be in [0, 1) (got {self.trailing_stop_pct})")
         if self.cash_reserve < 0:
             raise ValueError(f"cash_reserve must be >= 0 (got {self.cash_reserve})")
 
@@ -151,6 +179,7 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
 
     factor_weights = FactorWeights(**raw["factor_weights"])
     factor_lookbacks = FactorLookbacks(**raw.get("factor_lookbacks", {}))
+    universe = UniversePolicy(**raw.get("universe", {}))
 
     portfolio = raw["portfolio"]
     rebalance = raw["rebalance"]
@@ -167,9 +196,9 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
         factor_weights=factor_weights,
         rebalance_frequency=rebalance["frequency"],
         drift_threshold=rebalance["drift_threshold"],
-        entry_stop_loss_pct=risk["entry_stop_loss_pct"],
         trailing_stop_pct=risk["trailing_stop_pct"],
         cash_reserve=risk["cash_reserve"],
         risk_aversion=optimizer["risk_aversion"],
         factor_lookbacks=factor_lookbacks,
+        universe=universe,
     )

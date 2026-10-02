@@ -52,7 +52,7 @@ def _policy(trail_pct: float = 0.10) -> SmartBetaPolicy:
         factor_weights=FactorWeights(0.35, 0.30, 0.20, 0.15),
         factor_lookbacks=FactorLookbacks(252, 21, 252, 252, 60),
         rebalance_frequency="bimonthly", drift_threshold=0.05,
-        entry_stop_loss_pct=0.12, trailing_stop_pct=trail_pct,
+        trailing_stop_pct=trail_pct,
         cash_reserve=0.0,
         risk_aversion=1.0,
     )

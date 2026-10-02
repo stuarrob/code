@@ -48,7 +48,6 @@ frequency = "bimonthly"
 drift_threshold = 0.05
 
 [risk]
-entry_stop_loss_pct = 0.12
 trailing_stop_pct = 0.10
 cash_reserve = 70000
 
@@ -133,9 +132,9 @@ def test_infeasible_sizing_rejected(tmp_path):
 @pytest.mark.unit
 def test_stop_loss_bounds(tmp_path):
     """Stop losses must be strictly in (0, 1)."""
-    bad = VALID_TOML.replace("entry_stop_loss_pct = 0.12", "entry_stop_loss_pct = 1.5")
+    bad = VALID_TOML.replace("trailing_stop_pct = 0.10", "trailing_stop_pct = 1.5")
     path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="entry_stop_loss_pct"):
+    with pytest.raises(ValueError, match="trailing_stop_pct"):
         load_policy(path)
 
 
@@ -179,3 +178,17 @@ def test_missing_required_field_raises(tmp_path):
     path = _write(tmp_path, bad)
     with pytest.raises(KeyError):
         load_policy(path)
+
+
+@pytest.mark.unit
+def test_no_stop_and_rules_universe_are_the_shipped_defaults(tmp_path):
+    """Operator decisions 2026-09-15: trailing_stop_pct = 0 is valid (no stop) and the
+    checked-in policy selects the rules universe."""
+    policy = load_policy()
+    assert policy.trailing_stop_pct == 0.0
+    assert policy.universe.source == "rules"
+    assert policy.universe.max_expense_ratio == 0.0075
+    toml = VALID_TOML.replace("trailing_stop_pct = 0.10", "trailing_stop_pct = 0.0")
+    assert load_policy(_write(tmp_path, toml)).trailing_stop_pct == 0.0
+    with pytest.raises(ValueError, match="universe.source"):
+        load_policy(_write(tmp_path, VALID_TOML + '\n[universe]\nsource = "guess"\n'))

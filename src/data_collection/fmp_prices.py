@@ -53,6 +53,7 @@ DATA_ROOT = Path.home() / "trade_data" / "ETFTrader"
 DEFAULT_CACHE_DIR = DATA_ROOT / "fmp_adjusted"
 DEFAULT_PROCESSED_DIR = DATA_ROOT / "processed"
 PANEL_FILENAME = "etf_prices_adjusted.parquet"
+DOLLAR_VOLUME_FILENAME = "etf_dollar_volume.parquet"
 STATE_FILENAME = "price_refresh_state.json"
 
 SCOPE_CURATED = "curated"
@@ -354,35 +355,45 @@ def refresh_ticker(
     return TickerRefresh(ticker, ACTION_APPENDED, len(combined))
 
 
-def build_panel(tickers: list[str], cache_dir: Path = DEFAULT_CACHE_DIR) -> pd.DataFrame:
-    """Assemble the wide adjusted-close panel from the per-ticker cache.
+def build_panels(
+    tickers: list[str], cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Assemble the adjusted-close and dollar-volume panels from the per-ticker cache.
 
     Args:
         tickers: funds to include; those with no cache file are skipped.
         cache_dir: directory of per-ticker parquet files.
 
     Returns:
-        Dates x tickers of dividend-adjusted closes, restricted to the trading
-        days of :data:`CALENDAR_REFERENCE`.
+        ``(closes, dollar_volume)``, both dates x tickers on the trading days of
+        :data:`CALENDAR_REFERENCE`. Dollar volume is adjusted close x volume, the
+        point-in-time liquidity input of the rules universe.
 
     Raises:
         FmpPriceError: if the calendar reference has no cached history.
     """
-    series: dict[str, pd.Series] = {}
+    closes: dict[str, pd.Series] = {}
+    dollars: dict[str, pd.Series] = {}
     for ticker in tickers:
         cached = _read_cache(Path(cache_dir) / f"{ticker}.parquet")
         if cached is not None:
-            series[ticker] = cached["adj_close"]
-    if CALENDAR_REFERENCE not in series:
+            closes[ticker] = cached["adj_close"]
+            dollars[ticker] = cached["adj_close"] * cached["volume"]
+    if CALENDAR_REFERENCE not in closes:
         raise FmpPriceError(
             f"{CALENDAR_REFERENCE} has no cached history, so the panel has no market "
             f"calendar; it was not built"
         )
-    panel = pd.DataFrame(series).sort_index()
+    panel = pd.DataFrame(closes).sort_index()
     panel, dropped = restrict_to_trading_days(panel, reference=CALENDAR_REFERENCE)
     if dropped:
         logger.info("dropped %d non-market rows from the price panel", dropped)
-    return panel
+    return panel, pd.DataFrame(dollars).reindex(panel.index)
+
+
+def build_panel(tickers: list[str], cache_dir: Path = DEFAULT_CACHE_DIR) -> pd.DataFrame:
+    """The adjusted-close panel alone; see :func:`build_panels`."""
+    return build_panels(tickers, cache_dir)[0]
 
 
 def _read_state(processed_dir: Path) -> dict:
@@ -466,8 +477,9 @@ def refresh_prices(
             f"market calendar, so it was not rebuilt"
         )
 
-    panel = build_panel(wanted, cache_dir)
+    panel, dollar_volume = build_panels(wanted, cache_dir)
     _write_atomic(panel, processed_dir / PANEL_FILENAME)
+    _write_atomic(dollar_volume, processed_dir / DOLLAR_VOLUME_FILENAME)
 
     counts: dict[str, int] = {}
     for result in results.values():

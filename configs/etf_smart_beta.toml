@@ -33,9 +33,22 @@ frequency = "bimonthly"  # weekly | monthly | bimonthly | quarterly
 drift_threshold = 0.05   # Rebalance when any weight drifts > 5% from target.
 
 [risk]
-entry_stop_loss_pct = 0.12  # Fixed stop 12% below entry.
-trailing_stop_pct = 0.10    # Trailing stop 10% below the high-water mark.
+# No stop (operator decision 2026-09-15). The 10% GTC trailing stop cost
+# 3.4-3.6pp/yr in every universe and window tested and made the strategy
+# significantly worse than ACWI; see TID section 7. Zero = none attached, and
+# every existing stop is cancelled at the next run.
+trailing_stop_pct = 0.0
 cash_reserve = 30000        # USD kept unallocated at all times.
+
+[universe]
+# Rules universe (operator decision 2026-09-15): screens on the full FMP ETF
+# universe instead of the hand-written list. Same strategy earned 10.0%/yr vs
+# 8.1% on the curated list, 2011-2026; see TID section 3.
+source = "rules"            # rules | curated
+min_history_days = 252
+max_stale_days = 7
+min_dollar_volume = 1000000 # USD/day, 63-day median
+max_expense_ratio = 0.0075  # 75 bps
 
 [optimizer]
 risk_aversion = 1.5       # Mean-variance risk-aversion coefficient.

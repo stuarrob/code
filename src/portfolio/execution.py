@@ -177,7 +177,7 @@ def execute_proposal(
     ib: Optional[IBExecutor] = None,
     dry_run: bool = True,
     audit_dir: Path = DEFAULT_AUDIT_DIR,
-    attach_trailing_stops: bool = True,
+    attach_trailing_stops: Optional[bool] = None,
     ack_wait_sec: float = _ACK_WAIT_SEC,
     progress_callback: Optional[callable] = None,
     client_connector: Optional[Callable[[int], IBExecutor]] = None,
@@ -199,7 +199,9 @@ def execute_proposal(
             call `ib.placeOrder`. Default True for safety.
         audit_dir: where to write the JSONL log.
         attach_trailing_stops: if True, follow every BUY and EXTEND with
-            a TRAIL order covering the new shares.
+            a TRAIL order covering the new shares. Defaults to
+            ``policy.trailing_stop_pct > 0``; a policy with no stop attaches
+            none and the stop plan cancels every existing one.
         ack_wait_sec: seconds to sleep after each order to allow IB to
             report an ack.
         client_connector: returns a write connection for an API client id.
@@ -226,6 +228,8 @@ def execute_proposal(
             + "; ".join(violations)
         )
     connector = client_connector or (lambda _client_id: ib)
+    if attach_trailing_stops is None:
+        attach_trailing_stops = policy.trailing_stop_pct > 0
 
     audit_dir.mkdir(parents=True, exist_ok=True)
     audit_path = audit_dir / f"execution_{datetime.utcnow():%Y%m%d_%H%M%S}.jsonl"
