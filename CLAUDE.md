@@ -6,21 +6,31 @@
 > and to place trades itself. Mandate: a simple long-only ETF strategy benchmarked against
 > ACWI, held in Irish-domiciled UCITS ETFs; no leverage until the operator says so.
 > Trailing stops stay off unless they pass a re-test on the chosen strategy. **Strategy
-> (operator decision 2026-12-27): vanilla global beta, 100% ACWD** (SPDR MSCI ACWI UCITS,
-> IE00B44Z5B48, LSE USD line), which is also the benchmark; IBTA (short Treasuries) is
+> (operator decision 2026-12-27, restored the same day after a brief switch to 100% ACWD):
+> 50% IWMO (world momentum) / 50% IWQU (world quality)**, Irish UCITS, LSE USD lines,
+> benchmarked against ACWD (SPDR MSCI ACWI UCITS, IE00B44Z5B48). Backtest 2015-11 to
+> 2026-12: 11.87% CAGR against ACWD 10.94%; the edge over MSCI World (+0.45pp/yr,
+> bootstrap P(<=0) 34%, behind since 2020) is not proven. IBTA (short Treasuries) is
 > held as a cash sleeve a rebalance never trades, until the operator chooses to spend
-> most of it on the strategy. Defined in `configs/etf_smart_beta.toml`. Factors, then
-> long-short and leverage, are possible later adaptations, each a deliberate policy change
-> with its own evidence (long-short replaces rule 8, never bypasses it). Until the cleanup checkpoint passes, the app is NOT safe
-> to send orders: the 2026-12-27 audit found five critical order-path defects. The
-> `app.py:213` crash was removed with the old sidebar; four remain (Apply ignores the
-> typed port and defaults to live 4001; duplicate send on a second click; retry resends
-> the full quantity after a partial fill; options/futures keyed as stock). `.env` targets the LIVE
+> most of it on the strategy. Defined in `configs/etf_smart_beta.toml`. Long-short and
+> leverage are possible later adaptations, each a deliberate policy change with its own
+> evidence (long-short replaces rule 8, never bypasses it). The five critical order-path
+> defects of the 2026-12-27 audit are fixed: the `app.py:213` crash went with the old
+> sidebar, and stage 3 fixed the other four (Apply now uses the Step 1 port and account;
+> a proposal sends once; retry sends only the unfilled remainder; a non-stock position
+> halts the run, as does any order still working other than a trailing stop). Orders
+> are limit orders and contracts are pinned by ISIN, USD and contract id. No order has yet been sent through the new path. `.env` targets the LIVE
 > gateway (4001); there is no paper account. Live trailing stops placed by the operator
 > exist and must be reconciled before any sale.
 
 Project rules for ETFTrader. Read this fully before making non-trivial changes. Ask if
 anything here conflicts with what the user requests.
+
+**Operator decisions live in [docs/decisions/](docs/decisions/README.md)**, one record per
+file (record 0015). Read its index at the start of every session. Write a record in the
+same pass as any change it governs. Work runs under its panel gates: the operator approves
+a plan before any multi-file build, and an independent panel review of the diff happens
+before every commit, with its verdict in the review log.
 
 The universal standard — first principles, operating standard, claims, iterations and
 checkpoints, workflow, document writing, quant code style — lives in `~/.claude/CLAUDE.md`
@@ -143,9 +153,12 @@ This codebase places real orders. Treat the following as safety-critical:
 
 Rules:
 
-1. **Default to the paper-trading port.** Verify the IB connection target before running
-   any order-sending path. Never silently switch from paper to live — a switch is a
-   deliberate, commented, user-confirmed action.
+1. **Default to the live port, and show the target in red** (operator decision
+   2026-12-27, record 0021; replaces "default to the paper-trading port", since there is
+   no paper account). The app defaults to the live gateway (4001). Before any
+   order-sending step it shows the host, port and account in red, and every connection
+   after Step 1 uses the target the reviewed snapshot came from. Never switch the target
+   silently: a change of port or account is a deliberate, user-confirmed action.
 2. **Stop-loss and order-construction changes require explicit unit tests** that pin the
    trigger condition or the exact order payload. "Looks right" is not acceptable.
 3. **Don't refactor execution code without explicit user approval**, even if it looks ugly.
@@ -193,3 +206,4 @@ Rules:
 | [.claude/rules/testing.md](.claude/rules/testing.md) | `src/`, `tests/`, `scripts/`, `app.py` | markers, IB mocks, coverage targets |
 | [.claude/rules/documents.md](.claude/rules/documents.md) | `docs/` | TID as system of record, `etftrader.sty`, tracked PDFs, no live positions |
 | [.claude/rules/tooling.md](.claude/rules/tooling.md) | `pyproject.toml`, `pytest.ini`, `environment.yml`, CI and lint config | ruff / mypy / pre-commit / CI backlog — also read when asked to set up tooling |
+| [docs/decisions/](docs/decisions/README.md) | every session (read the index) | operator decisions, standing rules, rejected ideas, open questions, panel gates, review log |

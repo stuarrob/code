@@ -268,49 +268,6 @@ class TestAggregates:
 
 
 # ────────────────────────────────────────────────────────────────
-# Factor exposures
-# ────────────────────────────────────────────────────────────────
-
-class TestFactorExposures:
-    def test_before_after_deltas(self):
-        """Before: AAA-only (mom=1.0). After: BBB-only (mom=-1.0). Delta = -2.0."""
-        snap = _snapshot(
-            nav=100_000, cash=90_000,
-            positions=(_position("AAA", 100, 100.0),),
-        )
-        targets = pd.Series({"BBB": 0.10})
-        scores = pd.DataFrame({
-            "momentum": {"AAA": 1.0, "BBB": -1.0},
-            "quality": {"AAA": 0.5, "BBB": 0.5},
-        })
-        # BBB needs a price; propose_trades sources from snapshot Position.
-        # BBB has no held position → no price → skipped with warning.
-        # Instead: hold BBB at 0 shares? Position requires shares > 0 for
-        # long_positions to include it. Set up so both are held to test
-        # the exposure calc; sizing is not the point here.
-        snap = _snapshot(
-            nav=100_000, cash=80_000,
-            positions=(_position("AAA", 100, 100.0),
-                        _position("BBB", 100, 100.0)),
-        )
-        # Target: shift entirely to BBB.
-        targets = pd.Series({"BBB": 0.20})  # 20% of investable NAV in BBB, drop AAA
-        proposal = propose_trades(
-            snapshot=snap, target_weights=targets, cash_budget=0,
-            policy=_policy(cash_reserve=0),
-            factor_scores=scores,
-        )
-        # Exposures were computed: before mixes AAA+BBB, after is BBB-only.
-        assert len(proposal.factor_exposures) == 2
-        mom = next(f for f in proposal.factor_exposures if f.factor == "momentum")
-        # Before: 50/50 AAA+BBB -> 0.0 mean
-        assert mom.before == pytest.approx(0.0)
-        # After: BBB only -> -1.0
-        assert mom.after == pytest.approx(-1.0)
-        assert mom.delta == pytest.approx(-1.0)
-
-
-# ────────────────────────────────────────────────────────────────
 # Input validation
 # ────────────────────────────────────────────────────────────────
 

@@ -26,7 +26,9 @@ from dataclasses import dataclass, replace
 
 import pandas as pd
 
-from src.portfolio.ib_state import IBSnapshot
+from src.portfolio.ib_state import (
+    IBSnapshot, assert_no_working_orders, assert_tradable_positions,
+)
 from src.portfolio.policy import SmartBetaPolicy
 
 
@@ -110,7 +112,15 @@ def strategy_snapshot(snapshot: IBSnapshot, policy: SmartBetaPolicy) -> IBSnapsh
 
     Returns:
         The same snapshot if the policy has no sleeve, else a filtered copy.
+
+    Raises:
+        UnsupportedPositionError: a position is not a USD stock or ETF.
+        WorkingOrderError: an order other than a trailing stop is working.
+        Both are checked here because every proposal, and every send's
+        re-check of the account, starts here.
     """
+    assert_tradable_positions(snapshot)
+    assert_no_working_orders(snapshot)
     if policy.cash_sleeve is None:
         return snapshot
     sleeve = policy.cash_sleeve.ticker

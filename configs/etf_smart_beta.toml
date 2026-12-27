@@ -4,25 +4,34 @@
 # and the deterministic core consumes them. To change a value: edit it here,
 # restart the applet, and review the proposal.
 #
-# Strategy (operator decision 2026-12-27, replacing the same day's 50/50
-# momentum/quality mix): vanilla global beta, 100% MSCI ACWI in one Irish
-# accumulating UCITS ETF (LSE, USD line), which is also the benchmark.
-# Evidence the factor mix was not worth its bet: +0.45pp/yr over MSCI World,
-# bootstrap P(<=0) 34%, behind it since 2020 (research/2026-12-27_panel/
-# factor_followup.py under ~/trade_data/SmartBeta/). Long-only, no leverage.
+# Strategy (operator decision 2026-12-27, restoring the 50/50 mix after a
+# same-day switch to 100% ACWD): 50% world momentum, 50% world quality, held
+# in Irish-domiciled accumulating UCITS ETFs (LSE, USD lines), benchmarked
+# against MSCI ACWI (ACWD). Backtest 2015-11 to 2026-12: 11.87% CAGR against
+# ACWD 10.94%; +0.45pp/yr over MSCI World with bootstrap P(<=0) 34%, and
+# behind World since 2020, so the edge is not proven. Evidence:
+# research/2026-12-27_panel/factor_test.py, factor_followup.py and
+# aqr_factor_select.py under ~/trade_data/SmartBeta/. Long-only, no leverage.
 
 [meta]
-name = "global-beta-ucits"
+name = "momentum-quality-ucits"
 version = 2
 
 # Target funds. Weights must sum to 1.0. `ticker` is the IB symbol,
 # `fmp_symbol` the FMP price series, `isin` the fund identifier to trade by.
 [[holdings]]
-ticker = "ACWD"
-name = "SPDR MSCI All Country World UCITS ETF (Acc)"
-isin = "IE00B44Z5B48"
-fmp_symbol = "ACWD.L"
-weight = 1.0
+ticker = "IWMO"
+name = "iShares Edge MSCI World Momentum Factor UCITS ETF (Acc)"
+isin = "IE00BP3QZ825"
+fmp_symbol = "IWMO.L"
+weight = 0.50
+
+[[holdings]]
+ticker = "IWQU"
+name = "iShares Edge MSCI World Quality Factor UCITS ETF (Acc)"
+isin = "IE00BP3QZ601"
+fmp_symbol = "IWQU.L"
+weight = 0.50
 
 # Mandate benchmark. Its trading days define the price-panel calendar.
 [benchmark]

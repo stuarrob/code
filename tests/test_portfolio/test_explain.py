@@ -12,14 +12,14 @@ import pytest
 from src.portfolio.explain import narrate_proposal
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
-    FactorExposure, Trade, TradeProposal,
+    Trade, TradeProposal,
 )
 
 
 pytestmark = pytest.mark.unit
 
 
-def _proposal(trades=(), factor_exposures=(), warnings=(),
+def _proposal(trades=(), warnings=(),
               turnover=0.0, cost=0.0, cash_after=0.0,
               positions_after=0, investable_nav=100_000.0):
     return TradeProposal(
@@ -27,7 +27,6 @@ def _proposal(trades=(), factor_exposures=(), warnings=(),
         turnover_notional=turnover,
         turnover_pct_of_nav=turnover / max(investable_nav, 1),
         total_est_cost=cost,
-        factor_exposures=tuple(factor_exposures),
         investable_nav=investable_nav,
         cash_after=cash_after,
         n_positions_after=positions_after,
@@ -98,31 +97,6 @@ class TestNarrateProposal:
         assert "1 buy" in text
         assert "1 sell" in text
         assert "1 extend" in text
-
-    def test_factor_exposures_included_when_significant(self):
-        p = _proposal(
-            trades=(_t("SPY", ACTION_BUY, 100),),
-            factor_exposures=(
-                FactorExposure("momentum", 0.10, 0.30, 0.20),
-                FactorExposure("quality", 0.10, 0.10, 0.0),  # small — should be skipped
-            ),
-        )
-        text = narrate_proposal(p)
-        assert "momentum" in text
-        # Pithy narrator uses arrow, not "increases"
-        assert "↑" in text
-        # Quality delta 0.0 → below the 0.02 threshold → not mentioned in tilt
-
-    def test_factor_exposure_nan_skipped(self):
-        p = _proposal(
-            trades=(_t("SPY", ACTION_BUY, 100),),
-            factor_exposures=(
-                FactorExposure("value", float("nan"), 0.10, float("nan")),
-            ),
-        )
-        text = narrate_proposal(p)
-        # NaN factor should not crash and should not appear in tilt
-        assert "value" not in text.lower() or "value" in text.lower()  # weak — just don't crash
 
     def test_cash_after_reported(self):
         p = _proposal(

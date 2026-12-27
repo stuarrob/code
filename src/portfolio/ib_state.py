@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -168,6 +168,74 @@ class Position:
     market_value: float
     unrealized_pnl: float
     daily_pnl: float
+    # IB security type and quote currency. Only USD stocks and ETFs are
+    # tradable by this system; see :func:`assert_tradable_positions`.
+    sec_type: str = "STK"
+    currency: str = "USD"
+
+
+TRADABLE_SEC_TYPES = frozenset({"STK"})
+TRADABLE_CURRENCY = "USD"
+
+
+class UnsupportedPositionError(RuntimeError):
+    """The account holds something other than a USD-quoted stock or ETF.
+
+    The order path builds equity contracts and counts sale proceeds as USD.
+    An option sold as a stock, or a pence-quoted line counted as dollars
+    (about 100x too much cash), would trade wrongly, so the run halts.
+    """
+
+
+class WorkingOrderError(RuntimeError):
+    """A non-stop order is still working at IB.
+
+    A proposal sees positions, not resting orders: rebuilding it while a
+    sale is still working would sell the same shares twice (and go short),
+    and a working buy would be bought twice. Wait for it, or cancel it in
+    IB, then pull a fresh snapshot.
+    """
+
+
+def assert_tradable_positions(snapshot: "IBSnapshot") -> None:
+    """Raise if any position is not a USD-quoted stock or ETF.
+
+    Raises:
+        UnsupportedPositionError: naming every such position.
+    """
+    bad = [
+        f"{p.ticker} ({p.sec_type} {p.currency}, conid {p.conid})"
+        for p in snapshot.positions
+        if p.sec_type not in TRADABLE_SEC_TYPES or p.currency != TRADABLE_CURRENCY
+    ]
+    if bad:
+        raise UnsupportedPositionError(
+            "account holds positions that are not USD stocks or ETFs; the order "
+            "path cannot trade them, so nothing is proposed or sent: "
+            + ", ".join(bad)
+        )
+
+
+def assert_no_working_orders(snapshot: "IBSnapshot") -> None:
+    """Raise if any order other than a TRAIL SELL stop is working.
+
+    Trailing stops are reconciled by the proposal's stop plan; every other
+    open order (a resting limit from an earlier send, a manual order) must
+    finish or be cancelled before a proposal is built or sent.
+
+    Raises:
+        WorkingOrderError: naming every such order.
+    """
+    stops = set(snapshot.open_trails)
+    bad = [
+        f"{o.order_type} {o.action} {o.open_qty} {o.ticker} (order {o.order_id}, {o.status})"
+        for o in snapshot.open_orders if o not in stops
+    ]
+    if bad:
+        raise WorkingOrderError(
+            "orders are still working at IB — wait for them to fill or cancel them, "
+            "then pull a fresh snapshot: " + ", ".join(bad)
+        )
 
 
 @dataclass(frozen=True)
@@ -176,7 +244,7 @@ class OpenOrder:
 
     ``trailing_percent`` is populated for TRAIL orders — the applet
     needs this to reason about existing stop protection when generating
-    Extend trades (see `_compute_trail_qty` in s7_execute.py).
+    Extend trades (see `execution._compute_trail_qty`).
     """
 
     ticker: str
@@ -471,6 +539,8 @@ def _extract_positions(ib: "IB") -> list[dict]:
                 {
                     "ticker": it.contract.symbol,
                     "conid": int(getattr(it.contract, "conId", 0) or 0),
+                    "sec_type": str(getattr(it.contract, "secType", "") or ""),
+                    "currency": str(getattr(it.contract, "currency", "") or ""),
                     "shares": shares,
                     "avg_cost": float(it.averageCost),
                     "market_price": float(it.marketPrice),
@@ -490,6 +560,8 @@ def _extract_positions(ib: "IB") -> list[dict]:
             {
                 "ticker": p.contract.symbol,
                 "conid": int(getattr(p.contract, "conId", 0) or 0),
+                "sec_type": str(getattr(p.contract, "secType", "") or ""),
+                "currency": str(getattr(p.contract, "currency", "") or ""),
                 "shares": shares,
                 "avg_cost": avg_cost,
                 "market_price": avg_cost,  # No market data source available

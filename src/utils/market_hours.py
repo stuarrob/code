@@ -1,11 +1,21 @@
-"""US equity market-hours helper for the execution pre-flight check.
+"""Exchange-hours helper for the execution pre-flight check.
 
-Deliberately simple: regular trading hours are 09:30-16:00 US/Eastern,
-Monday-Friday. Exchange holidays and early closes are NOT modelled — on
-those days the check will say "open" when the market is closed. The
-applet surfaces this caveat next to the banner. For a monthly-cadence
-rebalance this is an acceptable approximation; orders sent on a holiday
-simply queue exactly like out-of-hours orders do.
+Two venues matter: the US exchanges, where the US-listed ETFs being migrated
+out trade, and the London Stock Exchange, where the policy's UCITS funds
+trade. Regular sessions, Monday to Friday, in each venue's own time zone:
+
+  - US:  09:30-16:00 America/New_York
+  - LSE: 08:00-16:30 Europe/London
+
+Both venues are open together only from 09:30 to 11:30 New York time (14:30 to
+16:30 London), outside the weeks when the US and UK clocks change on different
+dates. A migration that sells US ETFs and buys UCITS funds in one run needs
+that overlap.
+
+Deliberately simple: exchange holidays and early closes are NOT modelled; on
+those days the check says "open" when the venue is closed. The applet shows
+this caveat next to the banner. A limit order sent while a venue is closed
+waits for its next session.
 """
 
 from __future__ import annotations
@@ -15,23 +25,33 @@ from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
-RTH_OPEN = time(9, 30)
-RTH_CLOSE = time(16, 0)
+LONDON = ZoneInfo("Europe/London")
+
+VENUE_US = "US"
+VENUE_LSE = "LSE"
+
+# venue -> (time zone, session open, session close), local wall time.
+SESSIONS: dict[str, tuple[ZoneInfo, time, time]] = {
+    VENUE_US: (ET, time(9, 30), time(16, 0)),
+    VENUE_LSE: (LONDON, time(8, 0), time(16, 30)),
+}
 
 
 @dataclass(frozen=True)
 class MarketState:
-    """Snapshot of whether US regular trading hours are in session.
+    """Whether one venue's regular session is in progress.
 
     Attributes:
-        is_open: True during 09:30-16:00 ET on a weekday.
-        now_et: The evaluation time, in US/Eastern.
-        next_open: The next RTH open (== now if currently open).
-        next_close: The next RTH close after `now_et`.
-        minutes_to_open: Whole minutes until next_open (0 when open).
+        venue: ``"US"`` or ``"LSE"``.
+        is_open: True during the regular session on a weekday.
+        now_local: the evaluation time, in the venue's time zone.
+        next_open: the next session open (== now if currently open).
+        next_close: the next session close after ``now_local``.
+        minutes_to_open: whole minutes until ``next_open`` (0 when open).
     """
+    venue: str
     is_open: bool
-    now_et: datetime
+    now_local: datetime
     next_open: datetime
     next_close: datetime
     minutes_to_open: int
@@ -48,34 +68,35 @@ def _next_weekday_at(dt: datetime, t: time) -> datetime:
     return candidate
 
 
-def us_market_state(now: datetime | None = None) -> MarketState:
-    """Classify the current moment against US regular trading hours.
+def market_state(venue: str, now: datetime | None = None) -> MarketState:
+    """Classify a moment against one venue's regular session.
 
     Args:
-        now: Optional aware datetime (any tz). Defaults to the current
-            system time.
+        venue: a key of :data:`SESSIONS` (``"US"`` or ``"LSE"``).
+        now: optional aware datetime (any tz). Defaults to the current time.
 
     Returns:
-        MarketState. Holidays are not modelled (see module docstring).
+        MarketState in the venue's time zone. Holidays are not modelled.
+
+    Raises:
+        KeyError: unknown venue.
     """
-    now = now.astimezone(ET) if now is not None else datetime.now(ET)
-    is_weekday = now.weekday() < 5
-    is_open = is_weekday and RTH_OPEN <= now.time() < RTH_CLOSE
+    tz, open_t, close_t = SESSIONS[venue]
+    now = now.astimezone(tz) if now is not None else datetime.now(tz)
+    is_open = now.weekday() < 5 and open_t <= now.time() < close_t
 
     if is_open:
         next_open = now
-        next_close = now.replace(hour=RTH_CLOSE.hour,
-                                 minute=RTH_CLOSE.minute,
+        next_close = now.replace(hour=close_t.hour, minute=close_t.minute,
                                  second=0, microsecond=0)
         minutes = 0
     else:
-        next_open = _next_weekday_at(now, RTH_OPEN)
-        next_close = next_open.replace(hour=RTH_CLOSE.hour,
-                                       minute=RTH_CLOSE.minute)
+        next_open = _next_weekday_at(now, open_t)
+        next_close = next_open.replace(hour=close_t.hour, minute=close_t.minute)
         minutes = max(0, int((next_open - now).total_seconds() // 60))
 
     return MarketState(
-        is_open=is_open, now_et=now,
+        venue=venue, is_open=is_open, now_local=now,
         next_open=next_open, next_close=next_close,
         minutes_to_open=minutes,
     )

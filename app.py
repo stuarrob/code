@@ -26,12 +26,10 @@ from src.portfolio.ib_state import (
     DEFAULT_IB_CLIENT_ID,
     DEFAULT_IB_HOST,
     DEFAULT_IB_PORT,
-    DEFAULT_NAV_HISTORY_PATH,
     append_nav_snapshot,
     back_project_equity_curve,
     connect_read_only,
     fetch_snapshot,
-    load_nav_history,
 )
 from src.portfolio.pipeline import (
     MissingFundError,
@@ -55,13 +53,28 @@ from src.portfolio.explain import (
 from src.portfolio.execution import (
     DEFAULT_AUDIT_DIR,
     ClientConnector,
-    enrich_receipt_with_fills,
     execute_proposal,
-    retry_cancelled_market_orders,
+    proposal_fingerprint,
+    retry_unfilled_orders,
 )
+from src.utils.market_hours import VENUE_LSE, VENUE_US, market_state
 from src.data_collection import fmp_prices
 
 DEFAULT_PROCESSED_DIR = Path.home() / "trade_data" / "ETFTrader" / "processed"
+LIVE_PORT = 4001  # IB Gateway live port; 4002 is paper
+
+
+def _ib_target() -> tuple[str, int]:
+    """Host and port of the gateway the Step 1 snapshot came from.
+
+    Every later connection (preview, send, monitor, retry) uses this, never a
+    default, so the orders go where the reviewed snapshot came from.
+    """
+    target = st.session_state.get("ib_target")
+    if target is None:
+        st.error("No IB target: pull the Step 1 snapshot first.")
+        st.stop()
+    return target
 
 
 # ────────────────────────────────────────────────────────────────
@@ -373,6 +386,7 @@ with tab_setup:
 
                 if snap is not None:
                     st.session_state["ib_snapshot"] = snap
+                    st.session_state["ib_target"] = (ib_host, int(ib_port))
                     hist = append_nav_snapshot(snap)
                     st.session_state["nav_history"] = hist
                     st.success(
@@ -698,6 +712,11 @@ with tab_propose:
                         )
                         st.session_state["proposed_trades"] = proposal
                         st.session_state["explanation"] = None
+                        # A new proposal invalidates the preview and the gates.
+                        st.session_state["dry_receipt"] = None
+                        for _k in ("apply_gate_readonly_off", "apply_gate_confirmed",
+                                   "apply_gate_queue_open"):
+                            st.session_state.pop(_k, None)
                         st.success(
                             f"Proposal built — {len(proposal.trades)} trades, "
                             f"turnover \\${proposal.turnover_notional:,.0f} "
@@ -837,9 +856,16 @@ with tab_propose:
         # Cash + investable summary
         # ────────────────────────────────────────────────────────
         st.divider()
+        # Display only: the sleeve's value straight from the positions, so a
+        # guard in strategy_snapshot (working order, non-USD position) cannot
+        # stop tabs 5-7 rendering — the order monitor is needed most then.
+        _sleeve_value = sum(
+            float(p.market_value) for p in snap.positions
+            if policy.cash_sleeve is not None and p.ticker == policy.cash_sleeve.ticker
+        )
         st.caption(
             f"NAV before: **${snap.nav:,.0f}** · "
-            f"Cash sleeve (untouched): **${snap.nav - strategy_snapshot(snap, policy).nav:,.0f}** · "
+            f"Cash sleeve (untouched): **${_sleeve_value:,.0f}** · "
             f"Cash budget: **${cash_budget:,.0f}** · "
             f"Cash kept: **${effective_policy.cash_reserve:,.0f}** · "
             f"Investable NAV (target basket total): **${proposal.investable_nav:,.0f}**"
@@ -1019,18 +1045,38 @@ with tab_send:
             "placed at this step.** Review carefully before enabling the "
             "Apply gate below."
         )
+        check_contracts = st.checkbox(
+            "Check every contract with IB (read-only connection)", value=True,
+            help="Looks up each fund on IB and checks its ISIN, currency and "
+                 "contract id, and uses the real price tick for the limits. "
+                 "Untick to preview without the gateway (contracts unchecked).",
+        )
         if st.button("Refresh dry-run preview"):
             with st.spinner("Simulating…"):
+                ib_dry = None
                 try:
+                    if check_contracts:
+                        _host, _port = _ib_target()
+                        ib_dry = connect_read_only(host=_host, port=_port, client_id=39)
                     dry_receipt = execute_proposal(
-                        proposal=proposal, policy=policy,
-                        ib=None, dry_run=True, audit_dir=DEFAULT_AUDIT_DIR,
+                        proposal=proposal, policy=policy, snapshot=snap,
+                        ib=ib_dry, dry_run=True, audit_dir=DEFAULT_AUDIT_DIR,
                     )
                     st.session_state["dry_receipt"] = dry_receipt
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001 — shown to the operator
+                    st.session_state["dry_receipt"] = None
                     st.error(f"Dry-run failed: {exc}")
+                finally:
+                    if ib_dry is not None:
+                        ib_dry.disconnect()
 
         dry_receipt = st.session_state.get("dry_receipt")
+        if (dry_receipt is not None
+                and dry_receipt.fingerprint != proposal_fingerprint(proposal)):
+            # The preview belongs to an earlier proposal: never show it as
+            # this one's, and never let Apply rest on it.
+            st.session_state["dry_receipt"] = dry_receipt = None
+            st.warning("The dry-run preview was for an earlier proposal. Refresh it.")
         if dry_receipt is not None:
             all_orders = (list(dry_receipt.cancel_results) + list(dry_receipt.results)
                           + list(dry_receipt.trail_results))
@@ -1038,6 +1084,7 @@ with tab_send:
                 {
                     "Ticker": r.ticker, "Action": r.action,
                     "Order": r.order_kind, "Shares": r.shares,
+                    "Limit": r.limit_price,
                     "Trail %": (
                         f"{r.limit_or_trail_pct:.0%}"
                         if r.limit_or_trail_pct is not None else "—"
@@ -1049,38 +1096,29 @@ with tab_send:
             st.dataframe(preview_df, hide_index=True, use_container_width=True)
             st.caption(
                 f"{len(dry_receipt.cancel_results)} stop cancellations (sent first) + "
-                f"{len(dry_receipt.results)} market orders + "
+                f"{len(dry_receipt.results)} limit orders + "
                 f"{len(dry_receipt.trail_results)} trailing stops. "
                 f"Audit log written to `{dry_receipt.audit_log_path}`."
             )
 
             # ────────────────────────────────────────────────
-            # Market-hours pre-flight (2026-08-28: operator sent MKT
-            # orders 2h before the open and got a mixed bag of
-            # Cancelled / Inactive / queued without warning)
+            # Market-hours pre-flight. Sales of US-listed funds fill in US
+            # hours, buys of the UCITS funds in LSE hours; one run needs both.
             # ────────────────────────────────────────────────
             st.divider()
-            from src.utils.market_hours import us_market_state
-            mkt = us_market_state()
-            if mkt.is_open:
-                st.success(
-                    f"🟢 **US market is OPEN** — regular session until "
-                    f"{mkt.next_close:%H:%M} ET. Market orders will "
-                    f"execute promptly."
+            _us, _lse = market_state(VENUE_US), market_state(VENUE_LSE)
+            both_open = _us.is_open and _lse.is_open
+            for _m, _tz in ((_us, "New York"), (_lse, "London")):
+                (st.success if _m.is_open else st.warning)(
+                    f"**{_m.venue}** {'OPEN' if _m.is_open else 'CLOSED'} — "
+                    + (f"closes {_m.next_close:%H:%M} {_tz}" if _m.is_open
+                       else f"opens {_m.next_open:%a %H:%M} {_tz}")
                 )
-            else:
-                _h, _m = divmod(mkt.minutes_to_open, 60)
-                st.warning(
-                    f"🌙 **US market is CLOSED.** Next open: "
-                    f"**{mkt.next_open:%a %Y-%m-%d %H:%M} ET** "
-                    f"(in {_h}h {_m:02d}m). If you send now, liquid "
-                    f"names queue as *pending market open* and fill in "
-                    f"the opening auction; **thin names may be cancelled "
-                    f"by IB's market-order price protection** and will "
-                    f"need the retry-as-LMT button in Step 7 after the "
-                    f"open. (Exchange holidays are not modelled — on a "
-                    f"holiday this banner may wrongly show open.)"
-                )
+            st.caption(
+                "Sales wait for fills, then buys go only if the cash is there. "
+                "Both venues are open together 09:30-11:30 New York (14:30-16:30 "
+                "London). Exchange holidays are not modelled."
+            )
 
             # ────────────────────────────────────────────────
             # Two-key gate + Apply
@@ -1102,77 +1140,61 @@ with tab_send:
                 key="apply_gate_confirmed",
             )
             gate3 = True
-            if not mkt.is_open:
+            if not both_open:
                 gate3 = st.checkbox(
-                    f"**Queue for the open** — I understand the market is "
-                    f"closed and these orders will wait for the "
-                    f"{mkt.next_open:%H:%M} ET opening auction (thin "
-                    f"names may be cancelled and need a Step-7 retry).",
+                    "**Send outside the overlap** — I understand a venue is "
+                    "closed: limit orders there wait for its next session, "
+                    "and buys are skipped unless the sales fill within the wait.",
                     key="apply_gate_queue_open",
                 )
 
-            apply_enabled = bool(gate1 and gate2 and gate3)
-            if not apply_enabled:
-                st.info("Tick both boxes above to enable the Apply button.")
+            _host, _port = _ib_target()
+            fingerprint = proposal_fingerprint(proposal)
+            already_sent = st.session_state.get("sent_fingerprint") == fingerprint
+            # Safety rule 1 (record 0021): the target is always shown in red.
+            st.error(f"Target: {'**LIVE** ' if _port == LIVE_PORT else ''}gateway "
+                     f"{_host}:{_port}, account **{snap.account}** (from the Step 1 "
+                     f"snapshot; {LIVE_PORT} is live).")
+            if already_sent:
+                st.info("This proposal has been sent. Watch the monitor below; to "
+                        "trade again, pull a fresh snapshot and rebuild the proposal.")
+
+            apply_enabled = bool(gate1 and gate2 and gate3) and not already_sent
+            if not apply_enabled and not already_sent:
+                st.info("Tick the boxes above to enable the Apply button.")
 
             if st.button(
                 "APPLY TO IBKR",
                 type="primary",
                 disabled=not apply_enabled,
             ):
-                # Connect (client-id rotation as in Step 1).
-                candidate_ids = [
-                    int(st.session_state.get("cash_budget", 0) or 0) + 40 + i
-                    for i in range(10)
-                ]
-                # Fallback to sensible default range if no budget scoping.
-                if candidate_ids[0] < 40:
-                    candidate_ids = list(range(40, 50))
-
+                # Lock first: a rerun or second click can never send this again.
+                st.session_state["sent_fingerprint"] = fingerprint
+                from ib_insync import IB as _IB
                 ib = None
+                cid = None
                 last_exc: Exception | None = None
-                for cid in candidate_ids:
+                for cid in range(40, 50):
+                    ib = _IB()
                     try:
-                        ib = connect_read_only(
-                            host=DEFAULT_IB_HOST, port=DEFAULT_IB_PORT,
-                            client_id=cid,
-                        )
-                        # Read-only connection cannot place orders. Reconnect
-                        # in write mode.
-                        try:
-                            ib.disconnect()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        from ib_insync import IB as _IB
-                        ib = _IB()
-                        ib.connect(
-                            DEFAULT_IB_HOST, DEFAULT_IB_PORT,
-                            clientId=cid, readonly=False, timeout=10,
-                        )
+                        ib.connect(_host, _port, clientId=cid, readonly=False, timeout=10)
                         break
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001 — retried, then shown
                         last_exc = exc
-                        if ib is not None:
-                            try:
-                                ib.disconnect()
-                            except Exception:
-                                pass
-                            ib = None
-                        if ("326" not in str(exc)
-                                and "already in use" not in str(exc)):
+                        ib.disconnect()
+                        ib = None
+                        if "326" not in str(exc) and "already in use" not in str(exc):
                             break
 
                 if ib is None:
+                    st.session_state["sent_fingerprint"] = None  # nothing was sent
                     st.error(
-                        f"Could not open a WRITE connection to IB Gateway "
-                        f"(tried client IDs {candidate_ids}). Last error: "
-                        f"{last_exc}. Confirm Gateway is running and "
-                        f"Read-Only API is OFF."
+                        f"Could not open a WRITE connection to {_host}:{_port}. "
+                        f"Last error: {last_exc}. Confirm Gateway is running and "
+                        f"Read-Only API is OFF. Nothing was sent."
                     )
                 else:
-                    with st.status(
-                        "Sending orders to IBKR…", expanded=True,
-                    ) as sbox:
+                    with st.status("Sending orders to IBKR…", expanded=True) as sbox:
                         progress = st.progress(0.0)
                         label = st.empty()
 
@@ -1180,41 +1202,38 @@ with tab_send:
                             progress.progress(min(step / max(total, 1), 1.0))
                             label.markdown(f"`{step}/{total}` — {msg}")
 
-                        connector = ClientConnector(
-                            DEFAULT_IB_HOST, DEFAULT_IB_PORT,
-                            primary=ib, primary_client_id=cid,
-                        )
+                        connector = ClientConnector(_host, _port, primary=ib,
+                                                    primary_client_id=cid)
                         try:
+                            # The account as it is now, on the sending
+                            # connection; execution refuses to send if it
+                            # differs from what the proposal was built on.
+                            fresh = fetch_snapshot(ib)
                             receipt = execute_proposal(
-                                proposal=proposal, policy=policy,
+                                proposal=proposal, policy=policy, snapshot=fresh,
                                 ib=ib, dry_run=False,
                                 audit_dir=DEFAULT_AUDIT_DIR,
                                 progress_callback=_cb,
                                 client_connector=connector,
+                                expected_account=snap.account,
                             )
                             st.session_state["execution_receipt"] = receipt
-                            st.session_state["pre_execution_snapshot"] = snap
+                            st.session_state["pre_execution_snapshot"] = fresh
                             sbox.update(
                                 label=(
-                                    f"Execution complete — "
-                                    f"{receipt.n_ok} OK / "
+                                    f"Execution complete — {receipt.n_ok} OK / "
                                     f"{receipt.n_failed} failed. "
                                     f"See tab 7 for post-trade summary."
                                 ),
-                                state="complete",
-                                expanded=False,
+                                state="complete", expanded=False,
                             )
-                        except Exception as exc:  # noqa: BLE001
-                            sbox.update(
-                                label=f"Execution failed: {exc}",
-                                state="error",
-                            )
+                        except Exception as exc:  # noqa: BLE001 — shown; nothing hidden
+                            sbox.update(label=f"Execution refused or failed: {exc}",
+                                        state="error")
+                            st.error(f"{type(exc).__name__}: {exc}")
                         finally:
                             connector.close()
-                            try:
-                                ib.disconnect()
-                            except Exception:
-                                pass
+                            ib.disconnect()
 
                     receipt = st.session_state.get("execution_receipt")
                     if receipt is not None:
@@ -1282,28 +1301,28 @@ with tab_send:
             )
         with mon_c3:
             st.caption(
-                "Statuses: **⏳ Pending market open** — queued for the "
-                "opening auction · **🔵 Working** — live in the market · "
-                "**✅ Filled** · **❌ Cancelled** — use Step 7's "
-                "retry-as-LMT · **⚠️ Inactive** — needs manual attention."
+                "Statuses: **⏳ Pending market open** — waiting for the US "
+                "session · **🔵 Working** — live in the market · "
+                "**✅ Filled** · **❌ Cancelled** — use Step 7's retry of "
+                "the unfilled remainder · **⚠️ Inactive** — needs manual attention."
             )
 
         @st.fragment(run_every=(f"{mon_secs}s" if mon_auto else None))
         def _order_monitor() -> None:
             from src.portfolio.execution import poll_order_statuses
-            from src.utils.market_hours import us_market_state
 
             rec = st.session_state.get("execution_receipt")
             if rec is None:
                 return
-            mkt_now = us_market_state()
+            mkt_now = market_state(VENUE_US)
+            _mhost, _mport = _ib_target()
 
             ib_mon = None
             mon_exc: Exception | None = None
             for cid in range(60, 70):
                 try:
                     ib_mon = connect_read_only(
-                        host=DEFAULT_IB_HOST, port=DEFAULT_IB_PORT,
+                        host=_mhost, port=_mport,
                         client_id=cid,
                     )
                     break
@@ -1373,9 +1392,9 @@ with tab_send:
                     "Commission": st.column_config.NumberColumn(format="%.2f"),
                 },
             )
-            mkt_note = ("market OPEN"
+            mkt_note = ("US market OPEN"
                         if mkt_now.is_open
-                        else f"market opens {mkt_now.next_open:%a %H:%M} ET")
+                        else f"US market opens {mkt_now.next_open:%a %H:%M} ET")
             st.caption(
                 f"Last polled {pd.Timestamp.now():%H:%M:%S} local · "
                 f"{mkt_note} · polling via read-only client IDs 60-69."
@@ -1397,7 +1416,7 @@ with tab_summary:
         # Execution result headline
         # ────────────────────────────────────────────────────
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Market orders", f"{len(receipt.results)}")
+        m1.metric("Limit orders", f"{len(receipt.results)}")
         m2.metric("Trailing stops", f"{len(receipt.trail_results)}")
         m3.metric("Succeeded", f"{receipt.n_ok}")
         m4.metric("Failed", f"{receipt.n_failed}",
@@ -1419,10 +1438,11 @@ with tab_summary:
                 with st.spinner(
                     "Querying IB for actual fill prices and commissions…"
                 ):
+                    _rhost, _rport = _ib_target()
                     for cid in range(60, 70):
                         try:
                             ib_read = connect_read_only(
-                                host=DEFAULT_IB_HOST, port=DEFAULT_IB_PORT,
+                                host=_rhost, port=_rport,
                                 client_id=cid,
                             )
                             from src.portfolio.execution import (
@@ -1501,7 +1521,7 @@ with tab_summary:
                     }
                 except Exception:  # noqa: BLE001
                     ref_prices = {}
-        for r in receipt.results:  # only market orders count for slippage
+        for r in receipt.results:  # only the main orders count for slippage
             if r.fill_price is None or r.filled_qty is None:
                 continue
             ref = ref_prices.get(r.ticker)
@@ -1567,7 +1587,8 @@ with tab_summary:
             for r in all_orders
         ])
         # Sort so failures rise to the top.
-        failure_status = {"Cancelled", "Rejected", "Inactive", "ERROR"}
+        failure_status = {"Cancelled", "ApiCancelled", "Rejected", "Inactive", "ERROR",
+                          "Filled (partial)", "Gone (cancelled/rejected)"}
         result_df["_ord"] = result_df["Status"].map(
             lambda s: 0 if s in failure_status else 1
         )
@@ -1582,17 +1603,16 @@ with tab_summary:
         # ────────────────────────────────────────────────────
         failed = [
             r for r in receipt.results
-            if r.status in failure_status and r.order_kind == "MKT"
+            if r.status in failure_status and r.order_kind == "LMT"
         ]
         if failed:
-            st.subheader(f"⚠ {len(failed)} failed market orders")
+            st.subheader(f"⚠ {len(failed)} orders not fully filled")
             st.markdown(
-                "Common cause for **Cancelled** SELLs on thinly-traded ETFs at "
-                "end-of-day: IB's marketable-limit protection rejects MKT "
-                "orders that would cross too far from the last print. The "
-                "retry below resubmits these as **LMT** orders at a 50 bps "
-                "aggressive-cross offset (SELL below bid, BUY above ask), "
-                "which typically fills promptly during regular hours."
+                "A DAY limit that has not filled by the close is cancelled by IB. "
+                "The retry below resubmits **only the unfilled remainder** of "
+                "each, as a new limit 50 bps past the send-time reference. It "
+                "needs **Fetch fills** first (so the filled quantity is known) "
+                "and works only on the day of the send."
             )
             fail_df = pd.DataFrame([
                 {
@@ -1647,7 +1667,7 @@ with tab_summary:
                     )
                 else:
                     st.success(
-                        "All failed market orders recovered via retries. "
+                        "All unfilled orders recovered via retries. "
                         "Remaining check: trailing stops on retried BUYs."
                     )
             else:
@@ -1675,8 +1695,8 @@ with tab_summary:
                                f"audit log: {_exc}")
 
             retry_inactive = st.checkbox(
-                "Also retry **Inactive** orders (soft-rejected at IB — "
-                "e.g. out-of-hours MKT). Restricted tickers will simply "
+                "Also retry **Inactive** orders (soft-rejected at IB). "
+                "Restricted tickers will simply "
                 "fail again, visibly. **Note:** a retried BUY does NOT "
                 "get a trailing stop reattached automatically if its "
                 "original TRAIL also went Inactive — check Step 6's "
@@ -1687,20 +1707,23 @@ with tab_summary:
 
             rc1, rc2 = st.columns([1, 3])
             with rc1:
+                _retried = st.session_state.get("retry_sent_for") == receipt.fingerprint
                 do_retry = st.button(
-                    "Retry failed as LMT (50 bps aggressive)",
+                    "Retry the unfilled remainder (LMT, 50 bps)",
                     type="primary",
-                    disabled=_retry_trades is None,
+                    disabled=_retry_trades is None or _retried,
                 )
+                if _retried:
+                    st.caption("A retry of this send has gone. One retry per send.")
             with rc2:
                 st.caption(
-                    "Places one LMT per failed MKT order at reference "
-                    "price × (1 ± 0.5%). Reference is the send-time price "
+                    "Places one LMT per unfilled order, for the unfilled shares "
+                    "only, at reference price × (1 ± 0.5%). Reference is the send-time price "
                     "(from the proposal, or the audit log after a session "
                     "wipe) — safe for limits: a stale SELL either fills "
                     "at market or rests unfilled. Written to a separate "
-                    "audit log. Click ONCE — a second click places a "
-                    "second set of limit orders.")
+                    "audit log. One retry per send; it re-checks "
+                    "the account first and refuses sales above the shares held.")
             if _retry_trades is None:
                 st.info(
                     "Retry disabled: no reference prices available "
@@ -1708,28 +1731,47 @@ with tab_summary:
                 )
 
             if do_retry:
+                # Lock first: a rerun or second click can never retry again.
+                st.session_state["retry_sent_for"] = receipt.fingerprint
+                _reviewed = st.session_state.get("ib_snapshot")
                 with st.status("Retrying via LMT…", expanded=True) as sbox:
+                    _whost, _wport = _ib_target()
+                    from ib_insync import IB as _IB
+                    ib_write = None
+                    _wexc: Exception | None = None
                     for cid in range(70, 80):
+                        ib_write = _IB()
                         try:
-                            from ib_insync import IB as _IB
-                            ib_write = _IB()
-                            ib_write.connect(
-                                DEFAULT_IB_HOST, DEFAULT_IB_PORT,
-                                clientId=cid, readonly=False, timeout=10,
-                            )
-                            retry_receipt = retry_cancelled_market_orders(
+                            ib_write.connect(_whost, _wport, clientId=cid,
+                                             readonly=False, timeout=10)
+                            break
+                        except Exception as exc:  # noqa: BLE001 — retried, then shown
+                            _wexc = exc
+                            ib_write.disconnect()
+                            ib_write = None
+                            if "326" not in str(exc) and "already in use" not in str(exc):
+                                break
+                    if ib_write is None or _reviewed is None:
+                        st.session_state["retry_sent_for"] = None  # nothing was sent
+                        sbox.update(label=(f"Retry not sent: no write connection ({_wexc})"
+                                           if ib_write is None else
+                                           "Retry not sent: pull the Step 1 snapshot first"),
+                                    state="error")
+                    else:
+                        try:
+                            retry_receipt = retry_unfilled_orders(
                                 receipt=receipt,
                                 original_trades=_retry_trades,
-                                ib=ib_write, dry_run=False,
-                                audit_dir=DEFAULT_AUDIT_DIR,
+                                ib=ib_write, snapshot=fetch_snapshot(ib_write),
+                                dry_run=False, audit_dir=DEFAULT_AUDIT_DIR,
                                 limit_offset_bps=50.0,
                                 include_inactive=bool(retry_inactive),
+                                expected_account=_reviewed.account,
                             )
-                            try:
-                                ib_write.disconnect()
-                            except Exception:
-                                pass
                             st.session_state["retry_receipt"] = retry_receipt
+                            if not any(r.order_id is not None for r in retry_receipt.results):
+                                # Every row was refused: nothing went, keep the retry open.
+                                st.session_state["retry_sent_for"] = None
                             sbox.update(
                                 label=(
                                     f"Retry complete — "
@@ -1739,13 +1781,12 @@ with tab_summary:
                                 ),
                                 state="complete", expanded=False,
                             )
-                            break
-                        except Exception as exc:  # noqa: BLE001
-                            if "326" in str(exc) or "already in use" in str(exc):
-                                continue
-                            sbox.update(label=f"Retry failed: {exc}",
-                                         state="error")
-                            break
+                        except Exception as exc:  # noqa: BLE001 — shown; nothing hidden
+                            sbox.update(label=f"Retry refused or failed: {exc}",
+                                        state="error")
+                            st.error(f"{type(exc).__name__}: {exc}")
+                        finally:
+                            ib_write.disconnect()
 
             retry_receipt = st.session_state.get("retry_receipt")
             if retry_receipt is not None:
@@ -1777,10 +1818,11 @@ with tab_summary:
                 with st.spinner("Reconnecting to IB Gateway (read-only)…"):
                     ib = None
                     last_exc: Exception | None = None
+                    _phost, _pport = _ib_target()
                     for cid in range(50, 60):
                         try:
                             ib = connect_read_only(
-                                host=DEFAULT_IB_HOST, port=DEFAULT_IB_PORT,
+                                host=_phost, port=_pport,
                                 client_id=cid,
                             )
                             fresh = fetch_snapshot(ib)

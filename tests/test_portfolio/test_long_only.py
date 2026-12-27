@@ -19,6 +19,7 @@ import pytest
 from src.portfolio.execution import execute_proposal
 from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
 from src.portfolio.policy import SmartBetaPolicy
+from tests.test_portfolio.ib_stub import StubIB, conid_for
 from tests.test_portfolio.policy_factory import make_policy
 from src.portfolio.proposal import (
     ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
@@ -34,7 +35,7 @@ def _policy() -> SmartBetaPolicy:
 
 
 def _pos(ticker: str, shares: float, price: float = 50.0) -> Position:
-    return Position(ticker=ticker, conid=1, shares=shares, avg_cost=price,
+    return Position(ticker=ticker, conid=conid_for(ticker), shares=shares, avg_cost=price,
                     market_price=price, market_value=shares * price,
                     unrealized_pnl=0.0, daily_pnl=0.0)
 
@@ -122,62 +123,17 @@ def test_validation_rejects_stops_above_the_holding():
 
 # ── Execution: ordering and exact payloads ───────────────────────
 
-class _Status:
-    def __init__(self, status: str) -> None:
-        self.status = status
-
-
-class _Order:
-    def __init__(self, perm: int = 0) -> None:
-        self.permId, self.orderId = perm, perm
-
-
-class _Trade:
-    def __init__(self, order, status: str) -> None:
-        self.order, self.orderStatus = order, _Status(status)
-
-
-class StubIB:
-    """Records every cancel and placement, in order."""
-
-    def __init__(self, working=(), uncancellable=(), dead=()) -> None:
-        self.events: list[tuple] = []
-        self.working = {p: _Trade(_Order(p), "PreSubmitted") for p in working}
-        self.uncancellable, self.dead, self.next_id = set(uncancellable), set(dead), 1000
-
-    def qualifyContracts(self, *contracts) -> None:
-        pass
-
-    def reqOpenOrders(self):
-        return list(self.working.values())
-
-    def cancelOrder(self, order) -> None:
-        self.events.append(("cancel", order.permId))
-        if order.permId not in self.uncancellable:
-            self.working[order.permId].orderStatus.status = "Cancelled"
-
-    def placeOrder(self, contract, order):
-        order.orderId, self.next_id = self.next_id, self.next_id + 1
-        self.events.append(("place", contract.symbol, order.action,
-                            int(order.totalQuantity), order.orderType))
-        if (contract.symbol, order.action) in self.dead:
-            return _Trade(order, "Inactive")
-        return _Trade(order, "PreSubmitted" if order.orderType == "TRAIL" else "Filled")
-
-    def sleep(self, seconds: float) -> None:
-        pass
-
-
-def _live(proposal, ib, tmp_path):
-    return execute_proposal(proposal, _policy(), ib=ib, dry_run=False, audit_dir=tmp_path,
-                            ack_wait_sec=0.0)
+def _live(proposal, ib, tmp_path, snap, policy=None):
+    return execute_proposal(proposal, policy or _policy(), snap, ib=ib, dry_run=False,
+                            audit_dir=tmp_path, ack_wait_sec=0.0, expected_account="T",
+                            fill_polls=1, fill_poll_sec=0.0)
 
 
 def test_stop_is_cancelled_before_the_sell_and_no_new_stop_follows(tmp_path):
     snap = _snap([_pos("AVUV", 100)], [_stop("AVUV", 100, 555)])
     ib = StubIB(working=[555])
-    receipt = _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path)
-    assert ib.events == [("cancel", 555), ("place", "AVUV", "SELL", 100, "MKT")]
+    receipt = _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path, snap)
+    assert ib.events == [("cancel", 555), ("place", "AVUV", "SELL", 100, "LMT")]
     assert receipt.cancel_results[0].status == "Cancelled"
 
 
@@ -188,32 +144,33 @@ def test_partial_sell_places_the_resized_stop_after_the_sell(tmp_path):
     object.__setattr__(proposal, "trades", tuple(trades))
     object.__setattr__(proposal, "stop_plan", plan_stops(snap, trades))
     ib = StubIB(working=[114])
-    _live(proposal, ib, tmp_path)
-    assert ib.events == [("cancel", 114), ("place", "IMOM", "SELL", 24, "MKT"),
+    _live(proposal, ib, tmp_path, snap)
+    assert ib.events == [("cancel", 114), ("place", "IMOM", "SELL", 24, "LMT"),
                          ("place", "IMOM", "SELL", 266, "TRAIL")]
 
 
 def test_uncancellable_stop_blocks_the_sell(tmp_path):
     snap = _snap([_pos("AVUV", 100)], [_stop("AVUV", 100, 555)])
     ib = StubIB(working=[555], uncancellable=[555])
-    receipt = _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path)
-    assert ("place", "AVUV", "SELL", 100, "MKT") not in ib.events
+    receipt = _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path, snap)
+    assert ("place", "AVUV", "SELL", 100, "LMT") not in ib.events
     assert receipt.results[0].status == "ERROR" and receipt.errors
 
 
 def test_dead_sell_restores_protection(tmp_path):
     snap = _snap([_pos("VIDI", 261)], [_stop("VIDI", 166, 42)])
     ib = StubIB(working=[42], dead=[("VIDI", "SELL")])
-    _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path)
-    assert ib.events == [("cancel", 42), ("place", "VIDI", "SELL", 261, "MKT"),
+    _live(propose_trades(snap, pd.Series(dtype=float), 0.0, _policy()), ib, tmp_path, snap)
+    assert ib.events == [("cancel", 42), ("place", "VIDI", "SELL", 261, "LMT"),
                          ("place", "VIDI", "SELL", 261, "TRAIL")]
 
 
 def test_cover_buys_to_flat_with_no_trailing_stop(tmp_path):
     ib = StubIB()
-    proposal = propose_trades(_snap([_pos("FAAR", -33, 30.0)]), pd.Series(dtype=float), 0.0, _policy())
-    _live(proposal, ib, tmp_path)
-    assert ib.events == [("place", "FAAR", "BUY", 33, "MKT")]
+    snap = _snap([_pos("FAAR", -33, 30.0)])
+    proposal = propose_trades(snap, pd.Series(dtype=float), 0.0, _policy())
+    _live(proposal, ib, tmp_path, snap)
+    assert ib.events == [("place", "FAAR", "BUY", 33, "LMT")]
 
 
 def test_no_stop_is_attached_to_a_dead_buy(tmp_path):
@@ -223,8 +180,8 @@ def test_no_stop_is_attached_to_a_dead_buy(tmp_path):
     object.__setattr__(proposal, "trades", tuple(trades))
     object.__setattr__(proposal, "stop_plan", plan_stops(snap, trades))
     ib = StubIB(dead=[("VTV", "BUY")])
-    _live(proposal, ib, tmp_path)
-    assert ib.events == [("place", "VTV", "BUY", 20, "MKT")]
+    _live(proposal, ib, tmp_path, snap)
+    assert ib.events == [("place", "VTV", "BUY", 20, "LMT")]
 
 
 def test_refuses_to_send_a_proposal_that_could_go_short(tmp_path):
@@ -233,7 +190,7 @@ def test_refuses_to_send_a_proposal_that_could_go_short(tmp_path):
     object.__setattr__(proposal, "trades", (_trade("X", ACTION_SELL, 10, -15),))
     ib = StubIB()
     with pytest.raises(LongOnlyViolation, match="refusing to execute"):
-        _live(proposal, ib, tmp_path)
+        _live(proposal, ib, tmp_path, snap)
     assert ib.events == []
 
 
@@ -254,11 +211,11 @@ def test_no_stop_policy_cancels_every_existing_stop_and_attaches_none(tmp_path):
     assert all(s.recover_stop_shares == 0 and s.new_stop_shares == 0 for s in proposal.stop_plan)
     assert not any("no trailing stop" in w for w in proposal.warnings)
     ib = StubIB(working=[1, 2])
-    execute_proposal(proposal, _no_stop_policy(), ib=ib, dry_run=False, audit_dir=tmp_path, ack_wait_sec=0.0)
+    _live(proposal, ib, tmp_path, snap, policy=_no_stop_policy())
     assert [e for e in ib.events if e[0] == "cancel"] == [("cancel", 2), ("cancel", 1)]  # by ticker
-    assert ib.events.index(("cancel", 2)) < ib.events.index(("place", "SCHD", "SELL", 50, "MKT"))
+    assert ib.events.index(("cancel", 2)) < ib.events.index(("place", "SCHD", "SELL", 50, "LMT"))
     assert not [e for e in ib.events if e[0] == "place" and e[4] == "TRAIL"]
-    assert ("place", "SCHD", "SELL", 50, "MKT") in ib.events
+    assert ("place", "SCHD", "SELL", 50, "LMT") in ib.events
 
 
 def test_no_stop_policy_buy_gets_no_trail(tmp_path):
@@ -268,5 +225,5 @@ def test_no_stop_policy_buy_gets_no_trail(tmp_path):
     object.__setattr__(proposal, "trades", tuple(trades))
     object.__setattr__(proposal, "stop_plan", plan_stops(snap, trades, keep_stops=False))
     ib = StubIB()
-    execute_proposal(proposal, _no_stop_policy(), ib=ib, dry_run=False, audit_dir=tmp_path, ack_wait_sec=0.0)
-    assert ib.events == [("place", "VTV", "BUY", 20, "MKT")]
+    _live(proposal, ib, tmp_path, snap, policy=_no_stop_policy())
+    assert ib.events == [("place", "VTV", "BUY", 20, "LMT")]

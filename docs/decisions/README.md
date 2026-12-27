@@ -1,0 +1,103 @@
+# Decision records — ETFTrader
+
+One file per record. Together they are the project's memory: what was decided, what was
+rejected, what is still open, and the ideas worth testing. If a decision is not recorded
+here, it has not been made. CLAUDE.md points here, and every session reads this index.
+
+## Record types
+
+| Type | Use it for |
+|---|---|
+| Decision | A choice the operator made (a strategy, a fund, a sleeve, an architecture). |
+| Standing rule | A constraint every piece of work must respect (long-only, evidence standard). |
+| Rejected | Something tested and turned down, with the numbers, so it is not re-proposed blind. |
+| Open question | Something we do not know yet, and the test that would settle it. |
+| Idea | A direction worth testing later, and what it would need first. |
+
+## How records are kept
+
+1. **Record as we go.** When the operator decides, rejects or wonders about something,
+   a record is written in the same pass as any change it governs. "Record this" from the
+   operator means a new file here.
+2. **One file, one record,** named `NNNN-short-slug.md`, numbered in order, using the
+   template below. Areas: strategy, data, execution, risk, tax, architecture, process.
+3. **Never rewrite a record's substance.** A reversal is a new record that names the one
+   it supersedes; the old one's status becomes `SUPERSEDED by NNNN`. An open question
+   that gets answered is closed by the record that answers it.
+4. **Evidence is a path or a commit,** never "from the earlier run". A strategy record
+   carries its null and its pre-flight (0018).
+5. **A request that contradicts an active record stops the work.** Claude names the
+   record and what it protects, then waits.
+6. **The index below is updated with every new record.**
+
+## Panel supervision (0015)
+
+Work runs in stages: plan, build, checkpoint. The panel reviews at two gates; each
+reviewer owns one question and signs off or blocks.
+
+| Reviewer | Owns |
+|---|---|
+| Hedge fund investor | Is every claim of return or risk tested against the honest null and stated truthfully? |
+| Smart-beta PM | Is the implementation faithful: funds, weights, costs, rebalance rule, benchmark basis? |
+| Bank software engineer | Is the order path safe: pinned payloads, fail loudly, IB mocked, no silent live switch? |
+| Consultancy partner | Is the scope what the operator asked for, the plan staged, the output clear and short? |
+
+1. **Plan gate**, before any build of more than one file: one row per change and the
+   test that pins it. The operator approves.
+2. **Checkpoint gate**, before any commit: the checkpoint list in `~/.claude/CLAUDE.md`
+   (claims audit, non-slow tests, `.tex` recompile, pre-flight on any reported number,
+   stale-text sweep), then one independent review of the diff against the four questions,
+   by a fresh Sonnet subagent given the diff rather than Claude's conclusions. Blocking
+   findings are fixed or put to the operator, and the verdict goes in the review log.
+3. **The operator approves every commit and every order.** No order is sent without the
+   operator approving that exact proposal in the same session.
+
+## Template
+
+```markdown
+# NNNN — Title
+
+| Field | Value |
+|---|---|
+| Type | Decision / Standing rule / Rejected / Open question / Idea |
+| Area | strategy / data / execution / risk / tax / architecture / process |
+| Date | YYYY-MM-DD |
+| Status | Active / Open / SUPERSEDED by NNNN / Closed by NNNN |
+
+## What
+## Why
+## Evidence
+## Consequences and next test
+```
+
+## Index
+
+| # | Type | Area | Date | Title | Status |
+|---|---|---|---|---|---|
+| [0001](0001-git-holds-source-text-only.md) | Standing rule | process | 2026-09-14 | Git holds source text only | Active |
+| [0002](0002-fmp-prices-ib-broker-only.md) | Decision | data | 2026-09-15 | Fmp prices ib broker only | Active |
+| [0003](0003-bad-price-series-halts.md) | Standing rule | data | 2026-09-15 | Bad price series halts | Active |
+| [0004](0004-long-only-stops-never-exceed-holdings.md) | Standing rule | risk | 2026-09-15 | Long only stops never exceed holdings | Active |
+| [0005](0005-cash-neutral-proposals.md) | Standing rule | risk | 2026-07-10 | Cash neutral proposals | Active |
+| [0006](0006-no-trailing-stops.md) | Decision | risk | 2026-09-15 | No trailing stops | Active |
+| [0007](0007-etftrader-revived.md) | Decision | process | 2026-12-27 | Etftrader revived | Active |
+| [0008](0008-mandate-long-only-ucits-acwi-no-leverage.md) | Standing rule | strategy | 2026-12-27 | Mandate long only ucits acwi no leverage | Active |
+| [0009](0009-tax-migrate-to-irish-ucits.md) | Decision | tax | 2026-12-27 | Tax migrate to irish ucits | Active |
+| [0010](0010-parked-code-deleted.md) | Decision | process | 2026-12-27 | Parked code deleted | Active |
+| [0011](0011-rejected-rotation-and-trend-gate.md) | Rejected | strategy | 2026-12-27 | Rejected rotation and trend gate | Active |
+| [0012](0012-strategy-100pct-acwd.md) | Decision | strategy | 2026-12-27 | Strategy 100pct acwd | SUPERSEDED by 0013 |
+| [0013](0013-strategy-50-iwmo-50-iwqu.md) | Decision | strategy | 2026-12-27 | Strategy 50 iwmo 50 iwqu | Active |
+| [0014](0014-ibta-cash-sleeve-and-reserve.md) | Decision | risk | 2026-12-27 | Ibta cash sleeve and reserve | Active |
+| [0015](0015-panel-supervision.md) | Standing rule | process | 2026-12-27 | Panel supervision | Active |
+| [0016](0016-order-path-limit-orders-and-guards.md) | Decision | execution | 2026-12-27 | Order path limit orders and guards | Active |
+| [0017](0017-rewrite-in-place-multi-strategy.md) | Decision | architecture | 2026-12-27 | Rewrite in place multi strategy | Active |
+| [0018](0018-evidence-standard-for-strategy.md) | Standing rule | strategy | 2026-12-27 | Evidence standard for strategy | Active |
+| [0019](0019-is-the-factor-edge-real.md) | Open question | strategy | 2026-12-27 | Is the factor edge real | Open |
+| [0020](0020-leveraged-nasdaq-bond-sleeve.md) | Idea | strategy | 2026-12-27 | Leveraged nasdaq bond sleeve | Open |
+| [0021](0021-default-live-port-target-in-red.md) | Standing rule | execution | 2026-12-27 | Default live port target in red | Active |
+
+## Review log
+
+| Date | Checkpoint | Verdict | Blocking findings and how they were closed |
+|---|---|---|---|
+| 2026-12-27 | Stage 3: order path rebuild (records 0016, 0021) | First review BLOCKED (engineer, partner); second review BLOCKED on one item; passed after its fix | First review: (1) resting orders invisible, so a rebuilt proposal could sell twice: halt on any working non-stop order; (2) retry repeatable: one retry per send; (3) retry skipped account checks: fresh snapshot, holdings, cash and reserve checks; (4) stale dry-run preview: tied to the proposal by fingerprint; (5) UI rerun could abort a send: callback cannot stop it; (6) non-USD positions: halt; (7) guard tests missing: added, including app-level; (10, 11) evidence and claims corrected in 0013, 0016, 0017 and CLAUDE.md. Second review: (A) a working order crashed tabs 5-7: caption no longer calls the guard, AppTest added; (B) a refused retry used up the retry: only a retry that placed an order counts; (C) an old send could be retried after a newer one: refused. Not changed, fail safe: wire cash ignored at send; unheld funds priced off the last FMP close. 165 non-slow tests pass; claims audit clean. |

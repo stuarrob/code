@@ -110,25 +110,12 @@ def narrate_proposal(proposal: TradeProposal,
         lines.append("**Selling out of:** "
                      + ", ".join(f"{t.ticker} {_k(t.delta_notional)}" for t in top_sells) + ".")
 
-    # 4. Factor tilt — one line, only significant deltas
-    if proposal.factor_exposures:
-        tilts = []
-        for fe in proposal.factor_exposures:
-            if fe.before != fe.before or fe.after != fe.after:
-                continue
-            if abs(fe.delta) < 0.02:
-                continue
-            arrow = "↑" if fe.delta > 0 else "↓"
-            tilts.append(f"{fe.factor} {arrow} ({fe.delta:+.2f})")
-        if tilts:
-            lines.append("")
-            lines.append(f"**Factor tilt:** {' · '.join(tilts)}.")
-
-    # 5. Cash + warnings
+    # 4. Cash + warnings
     lines.append("")
     lines.append(
-        f"**Cash after:** {_dollar(proposal.cash_after)} "
-        f"(reserve target: policy-set)."
+        f"**Cash after:** {_dollar(proposal.cash_after)} at reference prices, "
+        f"{_dollar(proposal.cash_after_at_limits)} if every order fills at its "
+        f"limit (reserve {_dollar(proposal.cash_reserve)})."
     )
     if proposal.warnings:
         lines.append("")
@@ -166,7 +153,8 @@ def _proposal_to_dict(proposal: TradeProposal) -> dict:
         "cash_after": proposal.cash_after,
         "investable_nav": proposal.investable_nav,
         "trades": [asdict(t) for t in proposal.trades],
-        "factor_exposures": [asdict(f) for f in proposal.factor_exposures],
+        "cash_after_at_limits": proposal.cash_after_at_limits,
+        "cash_reserve": proposal.cash_reserve,
         "warnings": list(proposal.warnings),
     }
 
@@ -268,8 +256,8 @@ def narrate_with_claude(
     else:
         prompt = (
             "Explain the following proposal to the operator. Add colour where "
-            "the deterministic summary is thin — e.g. which factors are driving "
-            "the picks, how the portfolio's tilt is shifting, and any items "
+            "the deterministic summary is thin — e.g. what is sold and bought "
+            "and why the policy calls for it, and any items "
             "that deserve scrutiny (warnings, cash-reserve impact, or turnover "
             "spikes). Keep it under six short paragraphs.\n\n"
             "Proposal (JSON):\n"

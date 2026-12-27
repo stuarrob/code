@@ -56,12 +56,12 @@ def _write(tmp_path: Path, text: str) -> Path:
 
 
 def test_shipped_policy_is_the_operator_strategy():
-    """Pins the 2026-12-27 decision: 100% ACWD (vanilla global beta), IBTA sleeve, no stop."""
+    """Pins the 2026-12-27 decision: 50 IWMO / 50 IWQU, ACWD benchmark, IBTA sleeve, no stop."""
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert [(h.fund.ticker, h.fund.isin, h.fund.fmp_symbol, h.weight) for h in policy.holdings] == [
-        ("ACWD", "IE00B44Z5B48", "ACWD.L", 1.0)]
+        ("IWMO", "IE00BP3QZ825", "IWMO.L", 0.5), ("IWQU", "IE00BP3QZ601", "IWQU.L", 0.5)]
     assert (policy.benchmark.ticker, policy.benchmark.isin) == ("ACWD", "IE00B44Z5B48")
-    assert [f.ticker for f in policy.funds] == ["ACWD", "IBTA"]
+    assert [f.ticker for f in policy.funds] == ["IWMO", "IWQU", "ACWD", "IBTA"]
     assert policy.drift_threshold == 0.05
     assert policy.trailing_stop_pct == 0.0
     assert (policy.cash_sleeve.ticker, policy.cash_sleeve.isin) == ("IBTA", "IE00BYXPSP02")

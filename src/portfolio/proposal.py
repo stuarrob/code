@@ -5,8 +5,8 @@ This is the deterministic bridge between:
   - `ib_state.IBSnapshot` (current positions + cash + NAV) and
   - operator-supplied `cash_budget` (extra dollars to deploy this cycle)
 
-into a concrete list of BUY / SELL / EXTEND trades, with turnover,
-estimated costs, and factor-exposure deltas.
+into a concrete list of BUY / SELL / EXTEND trades, with turnover and
+estimated costs.
 
 **No orders are placed here.** This module is pure computation; the
 downstream applet step handles the guarded live-order path.
@@ -23,6 +23,11 @@ Design principles applied
   supported on IB retail equity.
 - **Minimum trade notional.** Trades below the minimum are dropped to
   avoid IB commission-drag on micro-orders.
+- **Cash at limit prices.** Execution sends limit orders priced
+  ``LIMIT_OFFSET_BPS`` past the reference price. The cash cap budgets every
+  buy at its limit price plus estimated cost, and every sell at its limit
+  price less cost, so the worst-case cash after the trades never falls below
+  the reserve.
 """
 
 from __future__ import annotations
@@ -30,7 +35,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-import numpy as np
 import pandas as pd
 
 try:
@@ -40,12 +44,17 @@ except ModuleNotFoundError:
     import logging
     logger = logging.getLogger(__name__)
 
-from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
+from src.portfolio.ib_state import IBSnapshot, OpenOrder
 from src.portfolio.policy import SmartBetaPolicy
 from src.backtesting.costs import TransactionCostModel
 
 
 DEFAULT_MIN_TRADE_NOTIONAL = 500.0  # USD
+
+# Execution prices every order as a limit this many basis points past the
+# reference price: buys above, sells below. The proposal budgets cash at those
+# limits, so the two modules must agree; execution imports this constant.
+LIMIT_OFFSET_BPS = 50.0
 
 # Action labels used in blotter and downstream execution.
 ACTION_BUY = "BUY"
@@ -138,15 +147,6 @@ class Trade:
 
 
 @dataclass(frozen=True)
-class FactorExposure:
-    """One factor's portfolio-weighted score, before vs after."""
-    factor: str
-    before: float
-    after: float
-    delta: float
-
-
-@dataclass(frozen=True)
 class TradeProposal:
     """The complete blotter for a rebalance run.
 
@@ -156,27 +156,32 @@ class TradeProposal:
         turnover_notional: sum of |delta_notional| over all trades.
         turnover_pct_of_nav: turnover_notional / nav_before.
         total_est_cost: sum of per-trade est_cost.
-        factor_exposures: portfolio-weighted factor scores before/after.
-            Empty tuple if scores not supplied.
         investable_nav: NAV + cash_budget - cash_reserve. This is the
             dollar amount that target_weights sum to.
-        cash_after: expected cash balance after all trades settle,
-            excluding the reserve.
+        cash_after: expected cash after all trades, at reference prices
+            less estimated costs (the reserve is part of it).
         n_positions_after: number of positions with non-zero target
             after applying all trades.
         warnings: list of soft warnings (e.g. "held-but-not-in-target",
             "cash reserve breached", "trade below min notional dropped").
+        stop_plan: one StopPlan per ticker held, stopped or traded.
+        cash_reserve: the cash the proposal keeps back (USD). Execution
+            re-checks it against confirmed sell proceeds before any buy.
+        cash_after_at_limits: cash after all trades if every order fills at
+            its limit price, less estimated costs. Never below
+            ``cash_reserve`` when the cash cap is binding.
     """
     trades: tuple[Trade, ...]
     turnover_notional: float
     turnover_pct_of_nav: float
     total_est_cost: float
-    factor_exposures: tuple[FactorExposure, ...]
     investable_nav: float
     cash_after: float
     n_positions_after: int
     warnings: tuple[str, ...] = field(default_factory=tuple)
     stop_plan: tuple[StopPlan, ...] = field(default_factory=tuple)
+    cash_reserve: float = 0.0
+    cash_after_at_limits: float = 0.0
 
 
 # ────────────────────────────────────────────────────────────────
@@ -188,7 +193,6 @@ def propose_trades(
     target_weights: pd.Series,
     cash_budget: float,
     policy: SmartBetaPolicy,
-    factor_scores: Optional[pd.DataFrame] = None,
     cost_model: Optional[TransactionCostModel] = None,
     min_trade_notional: float = DEFAULT_MIN_TRADE_NOTIONAL,
     prices: Optional[pd.DataFrame] = None,
@@ -205,9 +209,6 @@ def propose_trades(
             cycle. May be 0.
         policy: SmartBetaPolicy — provides cash_reserve, drift_threshold,
             min_weight, max_weight bounds.
-        factor_scores: optional DataFrame indexed by ticker, columns are
-            factor names (momentum / quality / volatility / value).
-            Used to compute factor-exposure before/after. Optional.
         cost_model: optional TransactionCostModel; defaults to the module
             default (2 bps spread + 2 bps slippage, $0 commission).
         min_trade_notional: drop any proposed trade below this dollar
@@ -248,7 +249,8 @@ def propose_trades(
     investable_nav = float(snapshot.nav) + float(cash_budget) - float(policy.cash_reserve)
     if investable_nav <= 0:
         return _empty_proposal(
-            snapshot, cash_budget, keep_stops=policy.trailing_stop_pct > 0, warnings=(
+            snapshot, cash_budget, keep_stops=policy.trailing_stop_pct > 0,
+            cash_reserve=float(policy.cash_reserve), warnings=(
                 f"Investable NAV ({investable_nav:.2f}) after reserve "
                 f"({policy.cash_reserve}) is not positive — no trades proposed.",
             ),
@@ -391,15 +393,6 @@ def propose_trades(
         ))
 
     # ────────────────────────────────────────────────────────────
-    # CASH-NEUTRALITY INVARIANT (2026-07-10 fix)
-    # ────────────────────────────────────────────────────────────
-    # After Change 2 (asymmetric drift) the raw trade list may still
-    # over-invest if the operator has a large ratio of new BUYs to
-    # SELLs (e.g. a full universe rotation). Enforce a hard cap:
-    #     buys - sells  <=  available_cash
-    # When violated, scale every BUY / EXTEND down proportionally.
-    # SELLs are never touched (do not force churn).
-    # ────────────────────────────────────────────────────────────
     # LONG-ONLY: cover every short to flat (2026-09-15)
     # ────────────────────────────────────────────────────────────
     # A short is always closed in full, whatever its size, and is never
@@ -423,61 +416,69 @@ def propose_trades(
             f"{p.ticker}: short {shares} shares — COVER to flat (long-only mandate)"
         )
 
-    cover_notional = sum(t.delta_notional for t in trades if t.action == ACTION_COVER)
+    # CASH-NEUTRALITY INVARIANT (2026-07-10; costs and limit prices added
+    # 2026-12-27): worst-case buys - sells <= cash - reserve - covers. When
+    # violated, every BUY / EXTEND is scaled down proportionally. SELLs are
+    # never touched (do not force churn).
+
+    offset = LIMIT_OFFSET_BPS / 10_000.0
+
+    def _buy_cash(t: Trade) -> float:
+        """Worst-case cash a buy or cover uses: limit price plus cost."""
+        return t.delta_notional * (1.0 + offset) + t.est_cost
+
+    def _sell_cash(t: Trade) -> float:
+        """Worst-case cash a sell raises: limit price less cost."""
+        return t.delta_notional * (1.0 - offset) - t.est_cost
+
+    def _is_buy(t: Trade) -> bool:
+        return t.delta_shares > 0 and t.action != ACTION_COVER
+
+    cover_cash = sum(_buy_cash(t) for t in trades if t.action == ACTION_COVER)
     available_cash = (
         float(snapshot.cash) + float(cash_budget) - float(policy.cash_reserve)
-        - cover_notional
+        - cover_cash
     )
-    buys_notional = sum(
-        t.delta_notional for t in trades
-        if t.delta_shares > 0 and t.action != ACTION_COVER
-    )
-    sells_notional = sum(t.delta_notional for t in trades if t.delta_shares < 0)
-    net_cash_out = buys_notional - sells_notional
+    buys_cash = sum(_buy_cash(t) for t in trades if _is_buy(t))
+    sells_cash = sum(_sell_cash(t) for t in trades if t.delta_shares < 0)
 
-    if net_cash_out > available_cash + 1e-6 and buys_notional > 0:
-        max_allowed_buys = max(available_cash + sells_notional, 0.0)
-        scale = max_allowed_buys / buys_notional
+    if buys_cash - sells_cash > available_cash + 1e-6 and buys_cash > 0:
+        max_allowed_buys = max(available_cash + sells_cash, 0.0)
+        scale = max_allowed_buys / buys_cash
         rebuilt: list[Trade] = []
         for t in trades:
-            if t.delta_shares <= 0 or t.action == ACTION_COVER:
+            if not _is_buy(t):
                 rebuilt.append(t)
                 continue
-            new_shares = int(t.delta_shares * scale)
-            if new_shares == 0:
-                # Scaled below one share — drop this BUY entirely and note.
-                warnings.append(
-                    f"{t.ticker}: BUY scaled to 0 shares by cash cap — dropped"
-                )
-                continue
-            new_notional = new_shares * t.market_price
-            if new_notional < min_trade_notional:
-                warnings.append(
-                    f"{t.ticker}: BUY scaled below min notional "
-                    f"{min_trade_notional:.0f} — dropped"
-                )
-                continue
-            new_cost = cost_model.calculate_trade_cost(new_notional, is_buy=True)
-            new_target_shares = int(t.current_shares) + new_shares
-            rebuilt.append(Trade(
-                ticker=t.ticker, action=t.action,
-                current_shares=int(t.current_shares),
-                target_shares=new_target_shares,
-                delta_shares=new_shares,
-                market_price=t.market_price,
-                delta_notional=float(new_notional),
-                est_cost=float(new_cost),
-                current_weight_pct=t.current_weight_pct,
-                target_weight_pct=t.target_weight_pct,
-                weight_gap_pct=t.weight_gap_pct,
-            ))
+            resized = _resize_buy(t, int(t.delta_shares * scale), cost_model,
+                                  min_trade_notional, warnings)
+            if resized is not None:
+                rebuilt.append(resized)
+        # Whole-share flooring after a proportional scale normally fits; a
+        # fixed per-order cost can leave it a few dollars over. Trim the
+        # largest buy one share at a time until the worst case fits.
+        while True:
+            over = (sum(_buy_cash(t) for t in rebuilt if _is_buy(t)) - sells_cash
+                    - available_cash)
+            buys = [t for t in rebuilt if _is_buy(t)]
+            if over <= 1e-6 or not buys:
+                break
+            largest = max(buys, key=lambda t: t.delta_notional)
+            idx = rebuilt.index(largest)
+            resized = _resize_buy(largest, largest.delta_shares - 1, cost_model,
+                                  min_trade_notional, warnings)
+            if resized is None:
+                del rebuilt[idx]
+            else:
+                rebuilt[idx] = resized
         trades = rebuilt
         warnings.append(
             f"Proposal cash-constrained — BUY notionals scaled to "
             f"{scale:.1%} of intended (available cash "
-            f"${available_cash:,.0f}, raw BUYs ${buys_notional:,.0f}, "
-            f"SELLs ${sells_notional:,.0f}). Reduces exposure but "
-            f"preserves relative BUY weights."
+            f"${available_cash:,.0f}; BUYs at limit plus cost "
+            f"${buys_cash:,.0f}; SELLs at limit less cost "
+            f"${sells_cash:,.0f}). Reduces exposure but preserves relative "
+            f"BUY weights."
         )
 
     # ────────────────────────────────────────────────────────────
@@ -494,12 +495,10 @@ def propose_trades(
     # position's target, so this can never overshoot; the loop budget
     # is the surplus itself, so cash can never fall below the reserve.
     if deploy_surplus:
-        buys_now = sum(t.delta_notional for t in trades if t.delta_shares > 0)
-        sells_now = sum(t.delta_notional for t in trades if t.delta_shares < 0)
-        costs_now = sum(t.est_cost for t in trades)
         surplus = (
             float(snapshot.cash) + float(cash_budget)
-            + sells_now - buys_now - costs_now
+            + sum(_sell_cash(t) for t in trades if t.delta_shares < 0)
+            - sum(_buy_cash(t) for t in trades if t.delta_shares > 0)
             - float(policy.cash_reserve)
         )
         if surplus > min_trade_notional:
@@ -527,12 +526,12 @@ def propose_trades(
             n_topped = 0
             for gap_value, ticker, cur_shares, price, cur_value in candidates:
                 alloc = min(gap_value, surplus)
-                add_shares = int(alloc / price)
+                add_shares = int(alloc / (price * (1.0 + offset)))
                 notional = add_shares * price
                 if add_shares == 0 or notional < min_trade_notional:
                     continue
                 cost = cost_model.calculate_trade_cost(notional, is_buy=True)
-                if notional + cost > surplus:
+                if notional * (1.0 + offset) + cost > surplus:
                     continue
                 cur_pct = cur_value / float(snapshot.nav) if snapshot.nav > 0 else 0.0
                 tgt_pct = float(target_weights.get(ticker, 0.0))
@@ -548,7 +547,7 @@ def propose_trades(
                     target_weight_pct=float(tgt_pct),
                     weight_gap_pct=float(tgt_pct - cur_pct),
                 ))
-                surplus -= notional + cost
+                surplus -= notional * (1.0 + offset) + cost
                 deployed += notional
                 n_topped += 1
                 if surplus < min_trade_notional:
@@ -569,20 +568,20 @@ def propose_trades(
     net_buy = sum(t.delta_notional for t in trades if t.delta_shares > 0)
     net_sell = sum(t.delta_notional for t in trades if t.delta_shares < 0)
     cash_after = float(snapshot.cash) + float(cash_budget) + net_sell - net_buy - total_cost
+    cash_after_at_limits = (
+        float(snapshot.cash) + float(cash_budget)
+        + sum(_sell_cash(t) for t in trades if t.delta_shares < 0)
+        - sum(_buy_cash(t) for t in trades if t.delta_shares > 0)
+    )
 
-    if cash_after < policy.cash_reserve - 1.0:  # tiny tolerance
+    if cash_after_at_limits < policy.cash_reserve - 1.0:  # tiny tolerance
         warnings.append(
-            f"Post-trade cash {cash_after:.0f} would fall below the "
-            f"cash reserve {policy.cash_reserve:.0f} — review sizing."
+            f"Post-trade cash at limit prices {cash_after_at_limits:.0f} would "
+            f"fall below the cash reserve {policy.cash_reserve:.0f} — review sizing."
         )
 
     # Positions after: anything with target_pct > 0 OR (current > 0 AND not fully sold).
     positions_after = _count_positions_after(current, target_weights, trades)
-
-    exposures = _factor_exposures(
-        current, target_weights, factor_scores,
-        current_nav=snapshot.nav, investable_nav=investable_nav,
-    ) if factor_scores is not None and not factor_scores.empty else ()
 
     stop_plan = plan_stops(snapshot, trades, keep_stops=policy.trailing_stop_pct > 0)
     n_cancel = sum(len(s.cancel_orders) for s in stop_plan)
@@ -605,12 +604,13 @@ def propose_trades(
         turnover_notional=float(turnover_notional),
         turnover_pct_of_nav=float(turnover_pct),
         total_est_cost=float(total_cost),
-        factor_exposures=exposures,
         investable_nav=float(investable_nav),
         cash_after=float(cash_after),
         n_positions_after=int(positions_after),
         warnings=tuple(warnings),
         stop_plan=stop_plan,
+        cash_reserve=float(policy.cash_reserve),
+        cash_after_at_limits=float(cash_after_at_limits),
     )
     violations = validate_long_only(proposal)
     if violations:
@@ -746,59 +746,50 @@ def _count_positions_after(current: dict, target: pd.Series,
     return sum(1 for shares in after.values() if shares > 0)
 
 
-def _factor_exposures(
-    current: dict[str, tuple[float, float, float]],
-    target_weights: pd.Series,
-    factor_scores: pd.DataFrame,
-    current_nav: float,
-    investable_nav: float,
-) -> tuple[FactorExposure, ...]:
-    """Compute portfolio-weighted factor scores before vs after."""
-    # Before: current dollar weights on the current NAV.
-    before_weights = pd.Series({
-        t: mv / current_nav for t, (_, _, mv) in current.items()
-    }, dtype=float) if current_nav > 0 else pd.Series(dtype=float)
-    # After: target weights on the investable NAV (as fraction of NAV,
-    # so cash residual dilutes the exposure).
-    after_weights = target_weights.copy() * (investable_nav / current_nav) \
-        if current_nav > 0 else target_weights.copy()
+def _resize_buy(t: Trade, new_shares: int, cost_model: TransactionCostModel,
+                min_trade_notional: float, warnings: list[str]) -> Optional[Trade]:
+    """A BUY / EXTEND resized to ``new_shares``, or None if it drops out.
 
-    out: list[FactorExposure] = []
-    for factor in factor_scores.columns:
-        scores = factor_scores[factor]
-        b = _weighted_mean(before_weights, scores)
-        a = _weighted_mean(after_weights, scores)
-        out.append(FactorExposure(factor=factor, before=b, after=a, delta=a - b))
-    return tuple(out)
-
-
-def _weighted_mean(weights: pd.Series, scores: pd.Series) -> float:
-    """Dollar-weighted mean of scores over holdings. NaN scores skipped
-    but their weight is not renormalised — a missing score reduces
-    coverage rather than distorts the mean."""
-    if weights.empty:
-        return float("nan")
-    aligned = weights.reindex(scores.index).fillna(0.0)
-    valid = ~scores.isna()
-    aligned = aligned[valid]
-    scores = scores[valid]
-    total_weight = aligned.sum()
-    if total_weight <= 0:
-        return float("nan")
-    return float((aligned * scores).sum() / total_weight)
+    Drops (with a warning) when the new size is zero shares or below the
+    minimum notional.
+    """
+    if new_shares <= 0:
+        warnings.append(f"{t.ticker}: BUY scaled to 0 shares by cash cap — dropped")
+        return None
+    new_notional = new_shares * t.market_price
+    if new_notional < min_trade_notional:
+        warnings.append(
+            f"{t.ticker}: BUY scaled below min notional "
+            f"{min_trade_notional:.0f} — dropped"
+        )
+        return None
+    return Trade(
+        ticker=t.ticker, action=t.action,
+        current_shares=int(t.current_shares),
+        target_shares=int(t.current_shares) + new_shares,
+        delta_shares=new_shares,
+        market_price=t.market_price,
+        delta_notional=float(new_notional),
+        est_cost=float(cost_model.calculate_trade_cost(new_notional, is_buy=True)),
+        current_weight_pct=t.current_weight_pct,
+        target_weight_pct=t.target_weight_pct,
+        weight_gap_pct=t.weight_gap_pct,
+    )
 
 
 def _empty_proposal(snapshot: IBSnapshot, cash_budget: float,
-                     warnings: tuple[str, ...], keep_stops: bool = True) -> TradeProposal:
+                     warnings: tuple[str, ...], keep_stops: bool = True,
+                     cash_reserve: float = 0.0) -> TradeProposal:
     return TradeProposal(
         trades=tuple(),
         turnover_notional=0.0,
         turnover_pct_of_nav=0.0,
         total_est_cost=0.0,
-        factor_exposures=tuple(),
         investable_nav=float(snapshot.nav) + float(cash_budget),
         cash_after=float(snapshot.cash) + float(cash_budget),
+        cash_after_at_limits=float(snapshot.cash) + float(cash_budget),
         n_positions_after=len(tuple(p for p in snapshot.long_positions)),
         warnings=warnings,
         stop_plan=plan_stops(snapshot, [], keep_stops=keep_stops),
+        cash_reserve=cash_reserve,
     )
