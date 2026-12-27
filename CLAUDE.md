@@ -53,13 +53,15 @@ Layout:
 - [app.py](app.py) — the live Streamlit portfolio applet (ADR-0001). The system starts here.
 - [configs/](configs/) — strategy config (`etf_smart_beta.toml`)
 - [src/](src/) — the package. All reusable logic lives here.
-  - [src/backtesting/](src/backtesting/) — the transaction cost model proposals use
+  - [src/backtesting/](src/backtesting/) — the transaction cost model proposals use, and the
+    backtest harness (engine, metrics, spec; record 0027)
   - [src/data_collection/](src/data_collection/) — FMP prices (`fmp_prices.py`) and the
     trading-day calendar filter (`series_hygiene.py`)
   - [src/portfolio/](src/portfolio/) — policy, strategy (targets and drift), price load
     (`pipeline.py`), proposals and stop plan, execution, IB state, LLM narration
   - [src/utils/](src/utils/) — shared helpers (logging, market hours)
-- [scripts/](scripts/) — repo checks (`audit_claims.py`, `preflight_backtest.py`)
+- [scripts/](scripts/) — repo checks (`audit_claims.py`, `preflight_backtest.py`) and the
+  backtest runner (`run_backtest.py`)
 - [tests/](tests/) — pytest suite
 - [docs/](docs/) — strategy documents (`.tex` and their compiled PDFs), ADRs, research
   backlog, `etftrader.sty`
