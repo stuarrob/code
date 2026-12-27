@@ -5,7 +5,7 @@ Interactive Brokers is used for the account and for orders, never for prices
 ``historical-price-eod/dividend-adjusted`` series for the funds the policy names
 and builds the wide panel the pipeline loads, ``processed/etf_prices_adjusted.parquet``.
 
-Columns are FMP symbols (``IWMO.L`` is the LSE USD line). Dates are tz-naive,
+Columns are FMP symbols (``ACWD.L`` is the LSE USD line). Dates are tz-naive,
 one row per trading day of the calendar reference (the policy benchmark).
 
 Why a refresh re-checks history

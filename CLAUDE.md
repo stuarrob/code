@@ -6,10 +6,12 @@
 > and to place trades itself. Mandate: a simple long-only ETF strategy benchmarked against
 > ACWI, held in Irish-domiciled UCITS ETFs; no leverage until the operator says so.
 > Trailing stops stay off unless they pass a re-test on the chosen strategy. **Strategy
-> (operator decision 2026-12-27): 50% IWMO / 50% IWQU** (MSCI World momentum and quality,
-> Irish UCITS, LSE USD lines), fixed weights, 5-point drift band, with IBTA (short
-> Treasuries) held as a cash sleeve that a rebalance never trades; defined in
-> `configs/etf_smart_beta.toml`. Until the cleanup checkpoint passes, the app is NOT safe
+> (operator decision 2026-12-27): vanilla global beta, 100% ACWD** (SPDR MSCI ACWI UCITS,
+> IE00B44Z5B48, LSE USD line), which is also the benchmark; IBTA (short Treasuries) is
+> held as a cash sleeve a rebalance never trades, until the operator chooses to spend
+> most of it on the strategy. Defined in `configs/etf_smart_beta.toml`. Factors, then
+> long-short and leverage, are possible later adaptations, each a deliberate policy change
+> with its own evidence (long-short replaces rule 8, never bypasses it). Until the cleanup checkpoint passes, the app is NOT safe
 > to send orders: the 2026-12-27 audit found five critical order-path defects. The
 > `app.py:213` crash was removed with the old sidebar; four remain (Apply ignores the
 > typed port and defaults to live 4001; duplicate send on a second click; retry resends

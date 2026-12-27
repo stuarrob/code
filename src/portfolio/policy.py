@@ -30,10 +30,10 @@ class Fund:
     """One exchange-traded fund the strategy prices or holds.
 
     Attributes:
-        ticker: IB symbol, the key positions and orders use (e.g. "IWMO").
+        ticker: IB symbol, the key positions and orders use (e.g. "ACWD").
         name: fund name as the issuer publishes it.
         isin: ISIN, the identifier to trade by (LSE tickers clash with US ones).
-        fmp_symbol: FMP price-series symbol (e.g. "IWMO.L" for the LSE USD line).
+        fmp_symbol: FMP price-series symbol (e.g. "ACWD.L" for the LSE USD line).
     """
 
     ticker: str
@@ -70,7 +70,7 @@ class SmartBetaPolicy:
     """The strategy's settings.
 
     Attributes:
-        name: free-text label (e.g. 'momentum-quality-ucits').
+        name: free-text label (e.g. 'global-beta-ucits').
         version: policy schema version, bumped on breaking changes.
         holdings: target funds; weights sum to 1.0, tickers unique.
         benchmark: mandate benchmark; its trading days define the price calendar.
@@ -113,9 +113,17 @@ class SmartBetaPolicy:
 
     @property
     def funds(self) -> tuple[Fund, ...]:
-        """Every fund the strategy prices: holdings, benchmark, then any cash sleeve."""
+        """Every fund the strategy prices, once each: holdings, benchmark, cash sleeve.
+
+        The benchmark may also be a holding (a pure index strategy); it is then
+        listed once.
+        """
         sleeve = (self.cash_sleeve,) if self.cash_sleeve is not None else ()
-        return tuple(h.fund for h in self.holdings) + (self.benchmark,) + sleeve
+        out: list[Fund] = []
+        for fund in tuple(h.fund for h in self.holdings) + (self.benchmark,) + sleeve:
+            if fund.ticker not in {f.ticker for f in out}:
+                out.append(fund)
+        return tuple(out)
 
 
 def _fund(raw: dict) -> Fund:
