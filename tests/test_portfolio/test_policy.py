@@ -181,14 +181,9 @@ def test_missing_required_field_raises(tmp_path):
 
 
 @pytest.mark.unit
-def test_no_stop_and_rules_universe_are_the_shipped_defaults(tmp_path):
-    """Operator decisions 2026-09-15: trailing_stop_pct = 0 is valid (no stop) and the
-    checked-in policy selects the rules universe."""
+def test_no_stop_is_the_shipped_default(tmp_path):
+    """Operator decision 2026-09-15, re-confirmed 2026-12-27: trailing_stop_pct = 0 is valid (no stop)."""
     policy = load_policy()
     assert policy.trailing_stop_pct == 0.0
-    assert policy.universe.source == "rules"
-    assert policy.universe.max_expense_ratio == 0.0075
     toml = VALID_TOML.replace("trailing_stop_pct = 0.10", "trailing_stop_pct = 0.0")
     assert load_policy(_write(tmp_path, toml)).trailing_stop_pct == 0.0
-    with pytest.raises(ValueError, match="universe.source"):
-        load_policy(_write(tmp_path, VALID_TOML + '\n[universe]\nsource = "guess"\n'))

@@ -6,6 +6,8 @@
 applet; IB is the account and the broker. The ETF-path notebook ritual (`s1…s7`) was removed
 from the repo (recover from commit `7fac03d`); the FX and leveraged code is kept as parked
 ideas.
+**Updated:** 2026-12-27 — the FX and leveraged code was deleted (last held in `618f941`; see
+`docs/PARKED_IDEAS.md`). References to it below are historical.
 **Deciders:** Stuart (owner)
 
 > **Scope: ETF smart-beta strategy only.** The FX and leveraged strategies are explicitly

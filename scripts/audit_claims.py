@@ -58,16 +58,6 @@ sys.path.insert(0, str(REPO))
 # mention inside them is not evidence that anything consumes the field.
 _POLICY_DEFINITION_FILES = {"policy.py"}
 
-# Strategy ideas the operator keeps but does not run (decision 2026-09-15): the
-# FX options sleeve with its data collectors, and the leveraged sleeve. Exempt
-# from the reachability check; they are not part of the live system.
-_PARKED_IDEAS = (
-    "src/fx_options/",
-    "src/leveraged/",
-    "src/data_collection/fx_",
-    "src/data_collection/databento_fx_collector.py",
-)
-
 # Non-text or data files that never belong in git, whatever git's own text
 # detection says about them (a CSV is text, but it is output, not source).
 _BINARY_SUFFIXES = frozenset({
@@ -369,7 +359,7 @@ def _module_imports(path: Path) -> set[str]:
 def _resolve(module: str) -> list[Path]:
     """Files in this repo that a dotted import name refers to.
 
-    Scripts import their siblings by bare name (``from ib_wait import ...``),
+    Scripts import their siblings by bare name (``from preflight_backtest import ...``),
     so ``scripts/`` is searched as well as the repo root.
     """
     out: list[Path] = []
@@ -417,8 +407,6 @@ def check_reachability(report: Report) -> None:
 
     for path in sorted(SRC.rglob("*.py")):
         if path.name == "__init__.py" or path in reachable:
-            continue
-        if str(path.relative_to(REPO)).replace("\\", "/").startswith(_PARKED_IDEAS):
             continue
         report.orphans.append(Finding(
             kind="unreachable-module",

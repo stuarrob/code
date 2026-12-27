@@ -70,34 +70,6 @@ class FactorLookbacks:
 
 
 @dataclass(frozen=True)
-class UniversePolicy:
-    """How the investable universe is chosen (see src/data_collection/universe.py).
-
-    Attributes:
-        source: ``"rules"`` (screens on the full FMP universe, the live choice
-            since 2026-09-15) or ``"curated"`` (the hand-written list).
-        min_history_days: trading days of adjusted closes required.
-        max_stale_days: trading days since the last print allowed.
-        min_dollar_volume: 63-day median dollar volume required, USD/day.
-        max_expense_ratio: expense ratio ceiling, decimal (0.0075 = 75 bps).
-    """
-
-    source: Literal["rules", "curated"] = "rules"
-    min_history_days: int = 252
-    max_stale_days: int = 7
-    min_dollar_volume: float = 1_000_000.0
-    max_expense_ratio: float = 0.0075
-
-    def __post_init__(self) -> None:
-        if self.source not in ("rules", "curated"):
-            raise ValueError(f"universe.source must be 'rules' or 'curated' (got {self.source!r})")
-        if self.min_history_days < 1 or self.max_stale_days < 1:
-            raise ValueError("universe history and staleness windows must be positive")
-        if self.min_dollar_volume < 0 or not 0.0 < self.max_expense_ratio < 1.0:
-            raise ValueError("universe liquidity and fee screens are out of range")
-
-
-@dataclass(frozen=True)
 class SmartBetaPolicy:
     """ETF smart-beta policy — the applet's tunable knob set.
 
@@ -117,7 +89,6 @@ class SmartBetaPolicy:
         cash_reserve: Minimum USD cash to keep unallocated.
         risk_aversion: MVO risk-aversion parameter.
         factor_lookbacks: Per-factor trading-day windows.
-        universe: How the investable universe is chosen.
     """
 
     name: str
@@ -132,7 +103,6 @@ class SmartBetaPolicy:
     cash_reserve: float
     risk_aversion: float
     factor_lookbacks: FactorLookbacks = field(default_factory=FactorLookbacks)
-    universe: UniversePolicy = field(default_factory=UniversePolicy)
 
     def __post_init__(self) -> None:
         if self.num_positions < 1:
@@ -179,7 +149,6 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
 
     factor_weights = FactorWeights(**raw["factor_weights"])
     factor_lookbacks = FactorLookbacks(**raw.get("factor_lookbacks", {}))
-    universe = UniversePolicy(**raw.get("universe", {}))
 
     portfolio = raw["portfolio"]
     rebalance = raw["rebalance"]
@@ -200,5 +169,4 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
         cash_reserve=risk["cash_reserve"],
         risk_aversion=optimizer["risk_aversion"],
         factor_lookbacks=factor_lookbacks,
-        universe=universe,
     )

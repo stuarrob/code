@@ -1,5 +1,18 @@
 # CLAUDE.md — ETFTrader
 
+> **REVIVED 2026-12-27 (operator decision; reverses the 2026-10-02 dormancy).** ETFTrader
+> is again the system the portfolio is run from; SmartBeta is not built. The webapp is to
+> be cleaned up (dead and old code removed — git is the archive), made to work end to end
+> and to place trades itself. Mandate: a simple long-only ETF strategy benchmarked against
+> ACWI, held in Irish-domiciled UCITS ETFs; no leverage until the operator says so.
+> Trailing stops stay off unless they pass a re-test on the chosen strategy. Until the
+> cleanup checkpoint passes, the app is NOT safe to send orders: the 2026-12-27 audit
+> found five critical order-path defects (`app.py:213` crash; Apply ignores the typed port
+> and defaults to live 4001; duplicate send on a second click; retry resends the full
+> quantity after a partial fill; options/futures keyed as stock). `.env` targets the LIVE
+> gateway (4001); there is no paper account. Live trailing stops placed by the operator
+> exist and must be reconciled before any sale.
+
 Project rules for ETFTrader. Read this fully before making non-trivial changes. Ask if
 anything here conflicts with what the user requests.
 
@@ -10,7 +23,7 @@ without it runs this repo with half its rules.
 
 ## What this repo is
 
-A Python 3.10+ quantitative ETF / FX trading project. Real money flows through this code
+A Python 3.10+ quantitative ETF trading project. Real money flows through this code
 via Interactive Brokers, so correctness and conservatism matter more than cleverness.
 
 **Data (operator decision 2026-09-15):** prices and fundamentals come from **FMP only** —
@@ -31,13 +44,8 @@ Layout:
   - [src/portfolio/](src/portfolio/) — pipeline, optimiser, proposals, execution, IB state,
     risk manager, stop-loss, sizing
   - [src/utils/](src/utils/) — shared helpers (logging, market hours)
-  - [src/fx_options/](src/fx_options/), [src/leveraged/](src/leveraged/) and the FX
-    collectors in `src/data_collection/` — **parked ideas** (see below)
-- [notebooks/scripts/](notebooks/scripts/) (`s8`–`s12`) and [signals/scripts/](signals/scripts/)
-  — drivers for the parked FX and leveraged ideas
 - [scripts/](scripts/) — repo checks (`audit_claims.py`, `preflight_backtest.py`),
-  `refresh_fundamentals.py`, and the parked ideas' drivers (`daily_fx_surface.py`,
-  `daily_signal_check.py`, `ib_wait.py`)
+  and `refresh_fundamentals.py`
 - [tests/](tests/) — pytest suite
 - [docs/](docs/) — strategy documents (`.tex` and their compiled PDFs), ADRs, research
   backlog, `etftrader.sty`
@@ -61,11 +69,10 @@ number in a document — never in `src/`, `scripts/` or `docs/`. That includes c
 works and is tested but is not wired in: correct and unused is still clutter, and it reads
 as part of the system when it is not.
 
-**Exception — parked ideas (operator decision 2026-09-15).** The FX options and leveraged
-sleeves (`src/fx_options/`, `src/leveraged/`, the FX collectors, `notebooks/scripts/s8`–`s12`,
-`signals/scripts/`, `daily_fx_surface.py`, `daily_signal_check.py`, `ib_wait.py`) are kept
-as unproven ideas. They fail test 1 by design, the audit exempts them by name, and nothing
-here claims they work.
+**No parked code (operator decision 2026-12-27).** The FX-options and leveraged sleeves,
+kept as parked ideas since 2026-09-15, were deleted; [docs/PARKED_IDEAS.md](docs/PARKED_IDEAS.md)
+records what they did and what a revisit needs. They return only after a base long-only
+strategy is running.
 
 **Text only.** Git tracks source text: code, tests, config, `.tex` and `.md`. The one binary
 exception is the compiled strategy PDFs in `docs/`. Notebooks, figures, panels, caches and
@@ -126,10 +133,7 @@ This codebase places real orders. Treat the following as safety-critical:
 - **IB order and account code:** [src/portfolio/execution.py](src/portfolio/execution.py),
   [src/portfolio/ib_state.py](src/portfolio/ib_state.py) and the applet's Send step.
 - **Order construction** anywhere — side, quantity, order type, time-in-force, account.
-  The parked ideas also build orders: `notebooks/scripts/s12_leveraged_execute.py` and
-  `signals/scripts/fx_signal_execute.py`.
 - **Stop-loss and trailing-stop logic** in [src/portfolio/](src/portfolio/).
-- **Leveraged ETF rebalancing / decay** assumptions in [src/leveraged/](src/leveraged/).
 
 Rules:
 
@@ -179,7 +183,7 @@ Rules:
 | `~/.claude/CLAUDE.md` | always | principles, operating standard, claims, checkpoints, workflow |
 | `~/.claude/rules/documents.md` | any `.tex`, `.sty`, `.md` | six writing rules, house style, palette, charts |
 | `~/.claude/rules/quant-code.md` | any `.py`, `.ipynb` | Python style, quantitative correctness |
-| [.claude/rules/python.md](.claude/rules/python.md) | `src/`, `scripts/`, `signals/`, `tests/`, `app.py`, `notebooks/` | project logger, base classes, cost model |
+| [.claude/rules/python.md](.claude/rules/python.md) | `src/`, `scripts/`, `tests/`, `app.py` | project logger, base classes, cost model |
 | [.claude/rules/testing.md](.claude/rules/testing.md) | `src/`, `tests/`, `scripts/`, `app.py` | markers, IB mocks, coverage targets |
 | [.claude/rules/documents.md](.claude/rules/documents.md) | `docs/` | TID as system of record, `etftrader.sty`, tracked PDFs, no live positions |
 | [.claude/rules/tooling.md](.claude/rules/tooling.md) | `pyproject.toml`, `pytest.ini`, `environment.yml`, CI and lint config | ruff / mypy / pre-commit / CI backlog — also read when asked to set up tooling |

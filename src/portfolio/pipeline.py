@@ -483,8 +483,7 @@ def score_factors(
             yield as a decimal, e.g. 0.025 for 2.5%). When present the
             value factor uses the yield + expense-ratio blend.
 
-        universe: explicit list of eligible tickers (the rules universe from
-            :func:`src.data_collection.universe.select_universe`). When given,
+        universe: explicit list of eligible tickers. When given,
             scoring is restricted to it and ``use_curated`` is ignored; the
             leverage ticker filter and the hygiene screen still run.
 

@@ -17,6 +17,6 @@ foreach ($d in @("processed","logs","fmp_adjusted")) {
     $p = Join-Path $DataRoot $d
     if (-not (Test-Path $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }
 }
-& $EnvPy -c "import numpy, pandas, cvxpy, ib_insync, yfinance, src; print('imports OK')"
+& $EnvPy -c "import numpy, pandas, cvxpy, ib_insync, src; print('imports OK')"
 & $EnvPy -m pytest -q -m "not slow and not requires_data and not integration"
 Write-Host "Done."

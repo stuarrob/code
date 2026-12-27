@@ -2,9 +2,7 @@
 paths:
   - "src/**"
   - "scripts/**"
-  - "signals/**"
   - "tests/**"
-  - "notebooks/**"
   - "app.py"
 ---
 # Python — ETFTrader specifics
