@@ -7,20 +7,26 @@ the full report into the result you are about to quote.
 
 Usage
 -----
-    python scripts/preflight_backtest.py --prices PANEL.parquet [--scores CACHE.parquet]
-                                         [--benchmark SPY] [--exclusions FILE]
+    python scripts/preflight_backtest.py --prices PANEL.parquet --benchmark ACWD.L
+                                         (--scores CACHE.parquet | --fixed-weights)
+                                         [--exclusions FILE]
+
+``--fixed-weights`` declares that the strategy under test scores nothing (the
+live strategy holds fixed weights), so G1 and G4 do not apply. Without it a
+missing ``--scores`` fails the run, so a factor backtest cannot skip G1 by
+omission.
 
 Gates
 -----
   G1  factor coverage      every factor scores >= MIN_COVERAGE of the universe at
-                           >= MIN_DATE_FRACTION of rebalance dates (needs --scores)
+                           >= MIN_DATE_FRACTION of rebalance dates
+                           (needs --scores; not applicable with --fixed-weights)
   G2  data basis           cross-sectional shock days listed for explanation;
                            benchmark present in the same panel
   G3  universe hygiene     no dead / frozen / stub / noise series, no leveraged
-                           or inverse funds (by filter, by known-ticker list, and
-                           by realised beta where a 1x cousin is available)
+                           or inverse funds from the known-ticker list
   G4  cache freshness      the scores cache's rebalance dates match what the panel
-                           implies (needs --scores)
+                           implies (needs --scores; not applicable with --fixed-weights)
 
 G5 (reproduction) and G6 (provenance) are procedural. They are not automated
 here, and a PASS below does not cover them.
@@ -35,10 +41,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from src.data_collection.etf_filters import is_leveraged_etf  # noqa: E402
-
 TD = 252
 
 # G1
@@ -50,7 +52,7 @@ SHOCK_MEDIAN_ABS_RET = 0.04
 NOISE_MAX_DAYS = 5          # |ret| > 25% days a real broad/sector fund can have
 STUB_FRACTION = 0.02        # last close < 2% of max
 FROZEN_UNIQUE_60D = 2
-# Leveraged / inverse funds the enumerated filter is known to miss (2026-09-12).
+# Leveraged / inverse US funds known to have reached earlier panels (2026-09-12).
 KNOWN_LEVERAGED = {"UBR", "ROM", "QLD", "UWM", "UGL", "UBT", "UST", "SSO", "DDM", "MVV",
                    "UPRO", "TQQQ", "SPXL", "TECL", "SOXL", "TNA", "NAIL", "LABU", "DUSL",
                    "GBTC"}   # GBTC is not leveraged but is crypto, outside the mandate
@@ -137,7 +139,7 @@ def gate_universe_hygiene(px: pd.DataFrame, exclusions: set[str]) -> tuple[bool,
             reasons.append("frozen")
         if bool(stub[t]):
             reasons.append(f"stub({last[t]:.4g}/{mx[t]:.4g})")
-        if is_leveraged_etf(t) or t in KNOWN_LEVERAGED:
+        if t in KNOWN_LEVERAGED:
             reasons.append("leveraged/out-of-mandate")
         if reasons and t not in exclusions:
             bad[t] = ", ".join(reasons)
@@ -162,7 +164,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--prices", required=True, type=Path)
     ap.add_argument("--scores", type=Path, default=None)
-    ap.add_argument("--benchmark", default="SPY")
+    ap.add_argument("--benchmark", required=True,
+                    help="benchmark column in the same panel, e.g. ACWD.L")
+    ap.add_argument("--fixed-weights", action="store_true",
+                    help="the strategy scores nothing; G1 and G4 do not apply")
     ap.add_argument("--exclusions", type=Path, default=None,
                     help="one ticker per line; already removed from the run under test")
     args = ap.parse_args()
@@ -194,10 +199,12 @@ def main() -> int:
         ok4, m4 = gate_cache_freshness(cached_dates, px_run)
         print(f"G4 cache freshness:\n{m4}")
         results.append(ok4)
+    elif args.fixed_weights:
+        print("G1/G4 not applicable: --fixed-weights (the strategy scores nothing)")
     else:
-        print("G1/G4 skipped (no --scores given) — NOT a pass")
+        print("G1/G4 skipped (no --scores and no --fixed-weights) — NOT a pass")
 
-    verdict = all(results) and args.scores is not None
+    verdict = all(results) and (args.scores is not None or args.fixed_weights)
     print("=" * 88)
     print(f"PRE-FLIGHT {'PASSED' if verdict else 'FAILED'}  — "
           f"{'results may be reported, with the shock days explained' if verdict else 'DO NOT REPORT'}")

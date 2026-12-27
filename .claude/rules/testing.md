@@ -21,7 +21,8 @@ paths:
 - **Mock IB.** Tests must never connect to a live broker — mock `ib_insync` clients at the
   module boundary.
 - Minimum coverage targets for changes:
-  - Factor calculations
+  - Target weights and the drift check
+  - Price-load guards (missing, stale, raw basis) driven from `collect_prices`
   - Position sizing
   - Stop-loss / trailing-stop trigger conditions
   - Order construction (side, qty, type, tif, account)

@@ -29,9 +29,8 @@ from src.portfolio.execution import (
     ExecutionReceipt, OrderResult,
     execute_proposal,
 )
-from src.portfolio.policy import (
-    FactorLookbacks, FactorWeights, SmartBetaPolicy,
-)
+from src.portfolio.policy import SmartBetaPolicy
+from tests.test_portfolio.policy_factory import make_policy
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
     Trade, TradeProposal,
@@ -46,16 +45,7 @@ pytestmark = pytest.mark.unit
 # ────────────────────────────────────────────────────────────────
 
 def _policy(trail_pct: float = 0.10) -> SmartBetaPolicy:
-    return SmartBetaPolicy(
-        name="exec-test", version=1,
-        num_positions=5, min_weight=0.02, max_weight=0.30,
-        factor_weights=FactorWeights(0.35, 0.30, 0.20, 0.15),
-        factor_lookbacks=FactorLookbacks(252, 21, 252, 252, 60),
-        rebalance_frequency="bimonthly", drift_threshold=0.05,
-        trailing_stop_pct=trail_pct,
-        cash_reserve=0.0,
-        risk_aversion=1.0,
-    )
+    return make_policy(name="exec-test", trail=trail_pct, cash_reserve=0.0)
 
 
 def _trade(ticker: str, action: str, delta: int, price: float = 100.0,

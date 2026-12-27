@@ -1,189 +1,112 @@
-"""Unit tests for the ETF smart-beta policy loader.
+"""Unit tests for the strategy policy loader.
 
-The policy is the applet's tunable knob set. These tests pin its schema
-and validation so a bad TOML file cannot silently drive a live trade.
+The policy names the funds the account holds. These tests pin its schema and
+validation so a bad TOML file cannot silently drive a live trade.
 """
 
 from __future__ import annotations
 
-import textwrap
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 
-from src.portfolio.policy import (
-    DEFAULT_POLICY_PATH,
-    FactorLookbacks,
-    FactorWeights,
-    SmartBetaPolicy,
-    load_policy,
-)
+from src.portfolio.policy import DEFAULT_POLICY_PATH, Fund, load_policy
 
+pytestmark = pytest.mark.unit
 
 VALID_TOML = """
 [meta]
 name = "test-policy"
-version = 1
+version = 2
 
-[portfolio]
-num_positions = 20
-min_weight = 0.02
-max_weight = 0.15
+[[holdings]]
+ticker = "IWMO"
+name = "World Momentum"
+isin = "IE00BP3QZ825"
+fmp_symbol = "IWMO.L"
+weight = 0.5
 
-[factor_weights]
-momentum = 0.35
-quality = 0.30
-value = 0.15
-volatility = 0.20
+[[holdings]]
+ticker = "IWQU"
+name = "World Quality"
+isin = "IE00BP3QZ601"
+fmp_symbol = "IWQU.L"
+weight = 0.5
 
-[factor_lookbacks]
-momentum = 252
-momentum_skip_recent = 21
-quality = 252
-value = 252
-volatility = 60
+[benchmark]
+ticker = "ACWD"
+name = "ACWI"
+isin = "IE00B44Z5B48"
+fmp_symbol = "ACWD.L"
 
 [rebalance]
-frequency = "bimonthly"
 drift_threshold = 0.05
 
 [risk]
-trailing_stop_pct = 0.10
-cash_reserve = 70000
-
-[optimizer]
-risk_aversion = 1.5
+trailing_stop_pct = 0.0
+cash_reserve = 30000
 """
 
 
-def _write(tmp_path: Path, toml_text: str) -> Path:
+def _write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "policy.toml"
-    path.write_text(textwrap.dedent(toml_text).strip(), encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
     return path
 
 
-@pytest.mark.unit
-def test_default_policy_ships_and_loads():
-    """The checked-in configs/etf_smart_beta.toml must always load cleanly."""
-    assert DEFAULT_POLICY_PATH.exists(), (
-        f"Default policy file missing at {DEFAULT_POLICY_PATH} — "
-        f"the applet cannot start without it."
-    )
-    policy = load_policy()
-    assert policy.name
-    assert policy.version >= 1
-    assert 1 <= policy.num_positions <= 100
-
-
-@pytest.mark.unit
-def test_load_from_explicit_path(tmp_path):
-    path = _write(tmp_path, VALID_TOML)
-    policy = load_policy(path)
-    assert policy.name == "test-policy"
-    assert policy.num_positions == 20
-    assert policy.factor_weights.momentum == 0.35
-    assert policy.trailing_stop_pct == 0.10
-    assert policy.cash_reserve == 70000
-
-
-@pytest.mark.unit
-def test_missing_file_raises():
-    with pytest.raises(FileNotFoundError, match="Policy file not found"):
-        load_policy("/no/such/policy.toml")
-
-
-@pytest.mark.unit
-def test_factor_weights_must_sum_to_one():
-    with pytest.raises(ValueError, match="must sum to 1"):
-        FactorWeights(momentum=0.5, quality=0.5, value=0.5, volatility=0.5)
-
-
-@pytest.mark.unit
-def test_factor_weights_reject_negative():
-    with pytest.raises(ValueError, match="must be >= 0"):
-        FactorWeights(momentum=1.1, quality=0.0, value=-0.1, volatility=0.0)
-
-
-@pytest.mark.unit
-def test_factor_weights_tolerance_allows_rounding(tmp_path):
-    """Weights that sum to 1.0000001 due to rounding must be accepted."""
-    weights = FactorWeights(momentum=0.3333, quality=0.3333, value=0.3334, volatility=0.0)
-    assert abs(sum(weights.as_dict().values()) - 1.0) < 1e-3
-
-
-@pytest.mark.unit
-def test_min_max_weight_ordering(tmp_path):
-    """min_weight > max_weight is invalid."""
-    bad = VALID_TOML.replace("min_weight = 0.02", "min_weight = 0.20")
-    path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="min_weight <= max_weight"):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_infeasible_sizing_rejected(tmp_path):
-    """20 positions * min_weight 0.10 = 2.0 exceeds 1.0 — must fail."""
-    bad = VALID_TOML.replace("min_weight = 0.02", "min_weight = 0.10")
-    path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="Infeasible sizing"):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_stop_loss_bounds(tmp_path):
-    """Stop losses must be strictly in (0, 1)."""
-    bad = VALID_TOML.replace("trailing_stop_pct = 0.10", "trailing_stop_pct = 1.5")
-    path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="trailing_stop_pct"):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_negative_cash_reserve_rejected(tmp_path):
-    bad = VALID_TOML.replace("cash_reserve = 70000", "cash_reserve = -1000")
-    path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="cash_reserve"):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_num_positions_must_be_positive(tmp_path):
-    bad = VALID_TOML.replace("num_positions = 20", "num_positions = 0")
-    path = _write(tmp_path, bad)
-    with pytest.raises(ValueError, match="num_positions"):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_factor_lookbacks_reject_zero():
-    with pytest.raises(ValueError, match="must be positive"):
-        FactorLookbacks(momentum=0)
-
-
-@pytest.mark.unit
-def test_policy_is_frozen(tmp_path):
-    """Frozen dataclass — mutation must raise so no code can silently
-    change a policy value between load and use."""
-    path = _write(tmp_path, VALID_TOML)
-    policy = load_policy(path)
-    with pytest.raises((AttributeError, TypeError)):
-        policy.num_positions = 5  # type: ignore[misc]
-
-
-@pytest.mark.unit
-def test_missing_required_field_raises(tmp_path):
-    """A TOML missing a required section must raise cleanly rather than
-    silently substituting a default."""
-    bad = VALID_TOML.replace("num_positions = 20\n", "")
-    path = _write(tmp_path, bad)
-    with pytest.raises(KeyError):
-        load_policy(path)
-
-
-@pytest.mark.unit
-def test_no_stop_is_the_shipped_default(tmp_path):
-    """Operator decision 2026-09-15, re-confirmed 2026-12-27: trailing_stop_pct = 0 is valid (no stop)."""
-    policy = load_policy()
+def test_shipped_policy_is_the_operator_strategy():
+    """Pins the 2026-12-27 decision: 50 IWMO / 50 IWQU, ACWD benchmark, no stop."""
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    assert [(h.fund.ticker, h.fund.isin, h.fund.fmp_symbol, h.weight) for h in policy.holdings] == [
+        ("IWMO", "IE00BP3QZ825", "IWMO.L", 0.5), ("IWQU", "IE00BP3QZ601", "IWQU.L", 0.5)]
+    assert (policy.benchmark.ticker, policy.benchmark.isin) == ("ACWD", "IE00B44Z5B48")
+    assert policy.drift_threshold == 0.05
     assert policy.trailing_stop_pct == 0.0
-    toml = VALID_TOML.replace("trailing_stop_pct = 0.10", "trailing_stop_pct = 0.0")
-    assert load_policy(_write(tmp_path, toml)).trailing_stop_pct == 0.0
+    assert (policy.cash_sleeve.ticker, policy.cash_sleeve.isin) == ("IBTA", "IE00BYXPSP02")
+
+
+def test_cash_sleeve_cannot_also_be_a_holding(tmp_path):
+    sleeve = '\n[cash_sleeve]\nticker = "IWMO"\nname = "x"\nisin = "IE00BYXPSP02"\nfmp_symbol = "X.L"\n'
+    with pytest.raises(ValueError, match="also a holding"):
+        load_policy(_write(tmp_path, VALID_TOML + sleeve))
+
+
+def test_funds_lists_holdings_then_benchmark(tmp_path):
+    policy = load_policy(_write(tmp_path, VALID_TOML))
+    assert [f.ticker for f in policy.funds] == ["IWMO", "IWQU", "ACWD"]
+
+
+def test_missing_file_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_policy(tmp_path / "absent.toml")
+
+
+@pytest.mark.parametrize("old, new, match", [
+    ("weight = 0.5\n\n[benchmark]", "weight = 0.6\n\n[benchmark]", "sum to 1.0"),
+    ('ticker = "IWQU"', 'ticker = "IWMO"', "duplicate"),
+    ('isin = "IE00BP3QZ601"', 'isin = "IE00BP3QZ60"', "ISIN"),
+    ("drift_threshold = 0.05", "drift_threshold = 0.0", "drift_threshold"),
+    ("trailing_stop_pct = 0.0", "trailing_stop_pct = 1.0", "trailing_stop_pct"),
+    ("cash_reserve = 30000", "cash_reserve = -1", "cash_reserve"),
+])
+def test_invalid_policy_is_refused(tmp_path, old, new, match):
+    assert VALID_TOML.count(old) == 1
+    with pytest.raises(ValueError, match=match):
+        load_policy(_write(tmp_path, VALID_TOML.replace(old, new)))
+
+
+def test_missing_required_field_raises(tmp_path):
+    with pytest.raises(KeyError):
+        load_policy(_write(tmp_path, VALID_TOML.replace('fmp_symbol = "ACWD.L"\n', "")))
+
+
+def test_policy_is_frozen(tmp_path):
+    policy = load_policy(_write(tmp_path, VALID_TOML))
+    with pytest.raises(FrozenInstanceError):
+        policy.cash_reserve = 0  # type: ignore[misc]
+
+
+def test_fund_needs_symbols():
+    with pytest.raises(ValueError, match="fmp_symbol"):
+        Fund(ticker="IWMO", name="x", isin="IE00BP3QZ825", fmp_symbol="")

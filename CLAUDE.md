@@ -5,11 +5,15 @@
 > be cleaned up (dead and old code removed — git is the archive), made to work end to end
 > and to place trades itself. Mandate: a simple long-only ETF strategy benchmarked against
 > ACWI, held in Irish-domiciled UCITS ETFs; no leverage until the operator says so.
-> Trailing stops stay off unless they pass a re-test on the chosen strategy. Until the
-> cleanup checkpoint passes, the app is NOT safe to send orders: the 2026-12-27 audit
-> found five critical order-path defects (`app.py:213` crash; Apply ignores the typed port
-> and defaults to live 4001; duplicate send on a second click; retry resends the full
-> quantity after a partial fill; options/futures keyed as stock). `.env` targets the LIVE
+> Trailing stops stay off unless they pass a re-test on the chosen strategy. **Strategy
+> (operator decision 2026-12-27): 50% IWMO / 50% IWQU** (MSCI World momentum and quality,
+> Irish UCITS, LSE USD lines), fixed weights, 5-point drift band, with IBTA (short
+> Treasuries) held as a cash sleeve that a rebalance never trades; defined in
+> `configs/etf_smart_beta.toml`. Until the cleanup checkpoint passes, the app is NOT safe
+> to send orders: the 2026-12-27 audit found five critical order-path defects. The
+> `app.py:213` crash was removed with the old sidebar; four remain (Apply ignores the
+> typed port and defaults to live 4001; duplicate send on a second click; retry resends
+> the full quantity after a partial fill; options/futures keyed as stock). `.env` targets the LIVE
 > gateway (4001); there is no paper account. Live trailing stops placed by the operator
 > exist and must be reconciled before any sale.
 
@@ -26,9 +30,9 @@ without it runs this repo with half its rules.
 A Python 3.10+ quantitative ETF trading project. Real money flows through this code
 via Interactive Brokers, so correctness and conservatism matter more than cleverness.
 
-**Data (operator decision 2026-09-15):** prices and fundamentals come from **FMP only** —
-a dividend-adjusted (total-return) panel refreshed from the applet, which locks loading
-until prices reach the last completed US session. **Interactive Brokers is the account and
+**Data (operator decision 2026-09-15):** prices come from **FMP only** — a
+dividend-adjusted (total-return) panel of the policy's funds, refreshed from the applet,
+which locks loading until prices reach the last completed session. **Interactive Brokers is the account and
 the broker**: snapshot, proposals, orders, trailing stops, fills. It is not a price source.
 Local data lives in `~/trade_data/ETFTrader/` and never in git; research scripts, notebooks
 and archived panels live in `~/trade_data/ETFTrader/research/`.
@@ -37,15 +41,13 @@ Layout:
 - [app.py](app.py) — the live Streamlit portfolio applet (ADR-0001). The system starts here.
 - [configs/](configs/) — strategy config (`etf_smart_beta.toml`)
 - [src/](src/) — the package. All reusable logic lives here.
-  - [src/backtesting/](src/backtesting/) — engine, metrics, cost & slippage models
-  - [src/data_collection/](src/data_collection/) — FMP prices (`fmp_prices.py`) and
-    fundamentals, universe lists, ETF filters, series hygiene
-  - [src/factors/](src/factors/) — momentum / quality / value / volatility factors
-  - [src/portfolio/](src/portfolio/) — pipeline, optimiser, proposals, execution, IB state,
-    risk manager, stop-loss, sizing
+  - [src/backtesting/](src/backtesting/) — the transaction cost model proposals use
+  - [src/data_collection/](src/data_collection/) — FMP prices (`fmp_prices.py`) and the
+    trading-day calendar filter (`series_hygiene.py`)
+  - [src/portfolio/](src/portfolio/) — policy, strategy (targets and drift), price load
+    (`pipeline.py`), proposals and stop plan, execution, IB state, LLM narration
   - [src/utils/](src/utils/) — shared helpers (logging, market hours)
-- [scripts/](scripts/) — repo checks (`audit_claims.py`, `preflight_backtest.py`),
-  and `refresh_fundamentals.py`
+- [scripts/](scripts/) — repo checks (`audit_claims.py`, `preflight_backtest.py`)
 - [tests/](tests/) — pytest suite
 - [docs/](docs/) — strategy documents (`.tex` and their compiled PDFs), ADRs, research
   backlog, `etftrader.sty`
@@ -88,7 +90,9 @@ reachability, so this is enforced rather than remembered.
 
 The universal rule (no result is reported until it has passed pre-flight) is enforced
 here by `scripts/preflight_backtest.py`, run on the exact inputs with its output attached.
-The script automates gates 1–4; gates 5 and 6 are procedural.
+The script automates gates 1–4; gates 5 and 6 are procedural. Gates 1 and 4 apply only
+to a strategy that scores a universe; for the live fixed-weight strategy run the script
+with `--fixed-weights`, which declares that and skips them by name, never by omission.
 This rule exists because on 2026-09-12 every headline result in the repo
 turned out to be wrong, and none of the failures were visible at the point of
 reporting: the quality and volatility factors had returned NaN at every rebalance date
@@ -120,7 +124,7 @@ pre-flight gates, each of which would have caught one of those:
 
 `scripts/audit_claims.py` checks the claims standard mechanically and exits non-zero:
 (A) decorative config, (B) exceptions no test asserts, (C) impossible price moves the live
-basis guard and hygiene screen would let through, (D) code no live path reaches and orphan
+basis guard would let through, (D) code no live path reaches and orphan
 figures and data, (E) binaries tracked in git. It runs at every checkpoint, before the commit.
 **Act on what it reports rather than explaining it away.**
 
@@ -145,20 +149,20 @@ Rules:
 3. **Don't refactor execution code without explicit user approval**, even if it looks ugly.
 4. **Fail loudly** in the trading path. Never `try/except: pass` around an order — if
    something is wrong, the right behavior is to halt, not to skip a fill silently.
-5. **A factor that cannot score the universe halts the run.** `BaseFactor.validate_output`
-   raises if more than `MAX_NAN_FRACTION` of a factor's scores are NaN. This exists because
-   quality and volatility returned NaN for every ticker, every day, from the strategy's
-   first live trade until 2026-09-12, and the integrator's `fillna(0.5)` hid it — the
-   account ran a momentum/value book while every document said 35/30/20/15. Do not
-   catch this exception; do not lower the threshold to make a run pass.
-6. **The universe is screened on price history, not just on ticker.** `score_factors`
-   applies `series_hygiene.drop_unhealthy_series(drop_stale=True)` after the ticker
-   screen: dead stubs, frozen series, noise series and delisted funds are removed and
-   listed on `ScoringResult.excluded_unhealthy`. The backtest diagnostic applies the same
-   screen without `drop_stale` (point-in-time). The leveraged enumeration was extended to
-   the full ProShares/Direxion families and `OUT_OF_MANDATE_TICKERS` catches crypto
-   products on the curated list. If a new fund reaches the top-30 that shouldn't be
-   there, the fix goes in one of those three places, with a test.
+5. **A bad price series halts the run; it is never dropped or filled.** `collect_prices`
+   raises if a policy fund is missing from the panel (`MissingFundError`), if any fund
+   moves more than 50% in a session (`RawPriceBasisError`), or if any fund's last print is
+   more than 7 days old (`StalePriceDataError`). With two funds there is no tolerance:
+   a bad series is one the account holds. This replaces the factor-coverage and universe
+   hygiene rules of 2026-09-12 (quality and volatility had returned NaN for thirteen years
+   behind a `fillna(0.5)`; a fund decayed to $0.0003 reached the top 30); that machinery
+   was deleted with the scored universe and is in git at `ca9e932`. Do not catch these
+   exceptions; do not loosen a threshold to make a run pass.
+6. **The tradable set is the policy's named funds, chosen by ISIN.** Nothing enters the
+   account that is not a holding in `configs/etf_smart_beta.toml`; everything else is
+   sold. LSE tickers clash with US ones (LSE "ACWI" is a sterling line), so a fund is
+   identified by ISIN and priced from its FMP `.L` series. Adding a fund is a policy
+   change with its own evidence, never an edit to make a trade go through.
 7. **Nothing about strategy performance is asserted without pre-flight.** See Pre-flight
    above. `scripts/preflight_backtest.py` must pass on the exact inputs.
 8. **The account is long-only for now; no stop may exceed the shares held.** The

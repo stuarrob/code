@@ -65,7 +65,7 @@ class TestNarrateProposal:
         p = _proposal(trades=(_t("SPY", ACTION_BUY, 100),), turnover=10_000)
         text = narrate_proposal(p)
         assert "SPY" in text
-        # Pithy narrator: buys appear under "Top buys" (no metadata) or "Buying into" (with metadata)
+        # Pithy narrator: buys appear under "Top buys"
         assert "Top buys" in text or "Buying into" in text
         assert "$10,000" in text  # turnover formatting
 
@@ -143,3 +143,16 @@ class TestNarrateProposal:
         assert "warning" in text.lower()
         assert "2 warning" in text
         assert "no market price" in text  # first warning verbatim
+
+
+@pytest.mark.unit
+def test_strategy_context_is_built_from_the_policy():
+    """The LLM is told the strategy the policy defines, not a hard-coded one."""
+    from src.portfolio.explain import describe_strategy
+    from tests.test_portfolio.policy_factory import make_policy
+
+    text = describe_strategy(make_policy(tickers=("IWMO", "IWQU"), drift=0.05, trail=0.0,
+                                         cash_reserve=30_000))
+    assert "50% IWMO" in text and "50% IWQU" in text and "BMK" in text
+    assert "5% from target" in text and "no trailing stops" in text
+    assert "momentum ·" not in text

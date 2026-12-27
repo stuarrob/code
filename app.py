@@ -1,14 +1,14 @@
 """ETFTrader — portfolio applet (ADR-0001).
 
-Local Streamlit operating surface for the ETF smart-beta strategy.
-Replaces the s1-s7 notebook ritual.
+Local Streamlit operating surface for the strategy: fixed target weights in
+Irish UCITS ETFs (configs/etf_smart_beta.toml), rebalanced on drift.
 
 Run:
     streamlit run app.py
 
 Architecture (per ADR-0001 and CLAUDE.md):
     - Deterministic core decides. The applet calls into `src/` for all
-      numbers — factor scoring, optimizer weights, order payloads.
+      numbers — target weights, drift, order payloads.
     - LLM narrates. Steps 5 (Explain) uses an LLM to describe *why*,
       but never sets a size or places an order.
     - Guarded apply. Step 6 (BIG switch) requires an explicit confirm
@@ -34,15 +34,13 @@ from src.portfolio.ib_state import (
     load_nav_history,
 )
 from src.portfolio.pipeline import (
+    MissingFundError,
     RawPriceBasisError,
     StalePriceDataError,
     collect_prices,
-    optimize_portfolio,
-    portfolio_hhi,
-    portfolio_volatility,
-    score_factors,
 )
 from src.portfolio.policy import DEFAULT_POLICY_PATH, load_policy
+from src.portfolio.strategy import check_drift, strategy_snapshot, target_weights
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
     propose_trades,
@@ -50,6 +48,7 @@ from src.portfolio.proposal import (
 from src.portfolio.explain import (
     DEFAULT_ANTHROPIC_MODEL,
     anthropic_available,
+    describe_strategy,
     narrate_proposal,
     narrate_with_claude,
 )
@@ -61,14 +60,6 @@ from src.portfolio.execution import (
     retry_cancelled_market_orders,
 )
 from src.data_collection import fmp_prices
-from src.data_collection.issuer_fundamentals import (
-    FUNDAMENTALS_MAX_AGE_DAYS,
-    FundamentalsCoverageError,
-    fundamentals_age_days,
-    load_fundamentals_series,
-    refresh_fundamentals_cache,
-)
-from src.data_collection.ticker_metadata import enrich_tickers
 
 DEFAULT_PROCESSED_DIR = Path.home() / "trade_data" / "ETFTrader" / "processed"
 
@@ -184,11 +175,10 @@ except Exception as exc:
 _DEFAULTS = {
     "cash_budget": 0.0,
     "target_cash_reserve": None,  # None => fall back to policy.cash_reserve
+    "planned_withdrawal": 0.0,
     "ib_snapshot": None,
     "price_load": None,
-    "scoring": None,
     "target_weights": None,
-    "opt_diagnostics": None,
     "proposed_trades": None,
     "explanation": None,
     "execution_receipt": None,
@@ -204,28 +194,25 @@ for key, default in _DEFAULTS.items():
 with st.sidebar:
     st.header("Policy")
     st.caption(f"`{DEFAULT_POLICY_PATH.name}` — edit + restart to change")
+    st.markdown(f"**{policy.name}** (v{policy.version})")
+    for _h in policy.holdings:
+        st.markdown(f"- {_h.fund.ticker}: `{_h.weight:.0%}`  \n  {_h.fund.name}")
     st.markdown(
-        f"**{policy.name}** (v{policy.version})  \n"
-        f"Positions: `{policy.num_positions}` "
-        f"({policy.min_weight:.0%}–{policy.max_weight:.0%} each)  \n"
-        f"Rebalance: `{policy.rebalance_frequency}` "
-        f"@ {policy.drift_threshold:.0%} drift  \n"
-        f"Stops: `{policy.entry_stop_loss_pct:.0%}` entry, "
-        f"`{policy.trailing_stop_pct:.0%}` trail  \n"
+        f"Benchmark: `{policy.benchmark.ticker}`  \n"
+        f"Rebalance: beyond {policy.drift_threshold:.0%} drift  \n"
+        f"Trailing stop: "
+        f"{'none' if policy.trailing_stop_pct == 0 else f'{policy.trailing_stop_pct:.0%}'}  \n"
         f"Cash reserve: `${policy.cash_reserve:,.0f}`"
+        + (f"  \nCash sleeve: `{policy.cash_sleeve.ticker}` (never traded)"
+           if policy.cash_sleeve is not None else "")
     )
-
-    st.markdown("**Factor blend**")
-    fw = policy.factor_weights.as_dict()
-    for name, weight in sorted(fw.items(), key=lambda kv: -kv[1]):
-        st.markdown(f"- {name.title()}: `{weight:.0%}`")
 
     st.divider()
     st.caption("Progress")
     _step_status = [
         ("1 · Cash budget", st.session_state["cash_budget"] > 0 or st.session_state["ib_snapshot"] is not None),
         ("2 · Data collected", st.session_state["price_load"] is not None),
-        ("3 · Optimised", st.session_state["target_weights"] is not None),
+        ("3 · Target checked", st.session_state["target_weights"] is not None),
         ("4 · Trades proposed", st.session_state["proposed_trades"] is not None),
         ("5 · Explained", st.session_state["explanation"] is not None),
         ("6 · Sent to IBKR", st.session_state["execution_receipt"] is not None),
@@ -239,17 +226,17 @@ with st.sidebar:
 # Main — seven tabs, one per step
 # ────────────────────────────────────────────────────────────────
 
-st.title("ETFTrader — smart-beta operator")
+st.title("ETFTrader")
 st.caption(
     "Deterministic pipeline (see `src/`) + LLM narration. "
     "Nothing goes to IBKR until you flip the BIG switch on tab 6."
 )
 
-tab_setup, tab_collect, tab_optimize, tab_propose, tab_explain, tab_send, tab_summary = st.tabs(
+tab_setup, tab_collect, tab_target, tab_propose, tab_explain, tab_send, tab_summary = st.tabs(
     [
         "1 · Cash",
         "2 · Collect",
-        "3 · Optimise",
+        "3 · Target",
         "4 · Propose",
         "5 · Explain",
         "6 · Send",
@@ -262,9 +249,11 @@ with tab_setup:
     st.header("Step 1 — cash + live IBKR snapshot")
     st.markdown(
         "**Target cash reserve** = how much cash you want left in the "
-        "account after the rebalance. That is your buffer. The optimiser "
+        "account after the rebalance. That is your buffer. The proposal "
         "will size the portfolio to leave exactly that amount unallocated "
         "(subject to drift bands). Set it to 0 for full deployment.\n\n"
+        "**Planned withdrawal** = cash you will transfer out. It is kept on top "
+        "of the reserve, so the rebalance does not invest it.\n\n"
         "**Additional cash** is only for **wire deposits in transit** — money "
         "you have moved to IB but that the read-only snapshot cannot see "
         "yet. Leave at 0 in almost all cases."
@@ -292,6 +281,19 @@ with tab_setup:
         # Persist the input into the actual state key
         st.session_state["target_cash_reserve"] = (
             st.session_state["target_cash_reserve_input"]
+        )
+
+        st.number_input(
+            "Planned withdrawal — cash to keep for a transfer out (USD)",
+            min_value=0.0,
+            step=1000.0,
+            format="%.0f",
+            key="planned_withdrawal",
+            help=(
+                "Added to the cash reserve for this proposal only. Set it back "
+                "to 0 once the transfer has left the account and the snapshot "
+                "shows the lower cash balance."
+            ),
         )
 
         st.number_input(
@@ -514,363 +516,160 @@ with tab_setup:
 
 
 with tab_collect:
-    st.header("Step 2 — refresh and load ETF prices")
+    st.header("Step 2 — refresh and load prices")
     st.markdown(
-        "Prices come from **FMP, dividend-adjusted** (total return); Interactive "
-        "Brokers supplies the account and places orders. When prices are behind "
-        "the last completed US session, or fundamentals are more than "
-        f"{FUNDAMENTALS_MAX_AGE_DAYS} days old, refresh here — loading and scoring "
-        "stay locked until the data is current. On load the quality filter keeps "
-        f"funds with at least {policy.factor_lookbacks.momentum} days of history "
-        "and under 10% missing bars."
+        "Prices come from **FMP, dividend-adjusted** (total return) for the "
+        "strategy's funds and its benchmark; Interactive Brokers supplies the "
+        "account and places orders. Loading stays locked until prices reach the "
+        "last completed session. On load, a missing fund, a stale fund or an "
+        "impossible one-day move halts the run."
     )
+    fund_symbols = [f.fmp_symbol for f in policy.funds]
+    price_status = fmp_prices.price_data_status(fund_symbols, processed_dir=DEFAULT_PROCESSED_DIR)
 
-    @st.cache_data(ttl=3600, show_spinner=False)
-    def _universe(scope_name: str) -> list[str]:
-        return fmp_prices.universe_tickers(scope_name)
-
-    n_curated = len(_universe(fmp_prices.SCOPE_CURATED))
-    n_full = len(_universe(fmp_prices.SCOPE_FULL))
-    full_universe = st.toggle(
-        f"Download the full ETF universe ({n_full:,} funds instead of {n_curated:,})",
-        value=False,
-        help=(
-            "Download scope only. The strategy always scores the curated list, "
-            "so this does not change the portfolio. The full universe is for "
-            "research and takes several times longer to refresh."
-        ),
-    )
-    scope = fmp_prices.SCOPE_FULL if full_universe else fmp_prices.SCOPE_CURATED
-    scope_tickers = _universe(scope)
-
-    price_status = fmp_prices.price_data_status(scope, processed_dir=DEFAULT_PROCESSED_DIR)
-    fund_age = fundamentals_age_days(scope_tickers)
-    fundamentals_fresh = fund_age is not None and fund_age <= FUNDAMENTALS_MAX_AGE_DAYS
-    data_current = price_status.is_current and fundamentals_fresh
-
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3 = st.columns(3)
     m1.metric("Last price bar",
               f"{price_status.panel_end:%Y-%m-%d}" if price_status.panel_end is not None else "—")
     m2.metric("Last completed session", f"{price_status.expected_session:%Y-%m-%d}")
-    m3.metric("Funds in panel",
-              f"{price_status.n_tickers:,}" if price_status.n_tickers else "—")
-    m4.metric("Fundamentals age", f"{fund_age:.0f} days" if fund_age is not None else "—")
+    m3.metric("Funds in panel", f"{price_status.n_tickers}" if price_status.n_tickers else "—")
 
     if price_status.is_current:
         st.success(f"Prices current: {price_status.reason}.")
     else:
         st.warning(f"Prices out of date: {price_status.reason}. Refresh before loading.")
-    if not fundamentals_fresh:
-        st.warning(
-            "Fundamentals out of date: "
-            + (f"last fetched {fund_age:.0f} days ago (limit {FUNDAMENTALS_MAX_AGE_DAYS} days)."
-               if fund_age is not None
-               else "some funds in scope have never been fetched.")
-        )
     for note in st.session_state.get("refresh_notes") or []:
         st.info(note)
 
-    if st.button(
-        "Refresh data from FMP",
-        type="secondary" if data_current else "primary",
-        help="Updates prices for the selected scope, and fundamentals when they are stale.",
-    ):
-        notes: list[str] = []
-        with st.status(f"Refreshing prices for {len(scope_tickers):,} funds from FMP…",
+    if st.button("Refresh prices from FMP",
+                 type="secondary" if price_status.is_current else "primary"):
+        with st.status(f"Refreshing {len(fund_symbols)} funds from FMP…",
                        expanded=True) as refresh_box:
             price_bar = st.progress(0, text="Starting…")
 
             def _price_progress(done: int, total: int, ticker: str) -> None:
                 price_bar.progress(min(done / max(total, 1), 1.0),
-                                   text=f"{done:,} / {total:,} funds · {ticker}")
+                                   text=f"{done} / {total} funds · {ticker}")
 
             try:
                 summary = fmp_prices.refresh_prices(
-                    scope_tickers, scope, processed_dir=DEFAULT_PROCESSED_DIR,
-                    progress_callback=_price_progress,
+                    fund_symbols, policy.benchmark.fmp_symbol,
+                    processed_dir=DEFAULT_PROCESSED_DIR, progress_callback=_price_progress,
                 )
             except fmp_prices.FmpPriceError as exc:
                 refresh_box.update(label=f"Price refresh failed: {exc}", state="error")
                 st.stop()
-            counts = ", ".join(f"{k} {v:,}" for k, v in sorted(summary.counts.items()))
+            counts = ", ".join(f"{k} {v}" for k, v in sorted(summary.counts.items()))
             refresh_box.update(
                 label=(f"Prices refreshed in {summary.elapsed_sec:.0f}s — "
-                       f"{summary.n_panel_tickers:,} funds through "
+                       f"{summary.n_panel_tickers} funds through "
                        f"{summary.panel_end:%Y-%m-%d} ({counts})."),
                 state="complete", expanded=False,
             )
-        notes.append(f"Last price refresh: {summary.n_requested:,} funds in "
-                     f"{summary.elapsed_sec:.0f}s ({counts}).")
+        notes = [f"Last price refresh: {summary.n_requested} funds ({counts})."]
         if summary.failed:
-            notes.append(
-                f"FMP returned no data for {len(summary.failed):,} funds; they keep any "
-                f"cached history, and the staleness guard drops those that stopped "
-                f"printing: {', '.join(summary.failed[:20])}"
-                f"{' …' if len(summary.failed) > 20 else ''}"
-            )
-        if not fundamentals_fresh:
-            with st.status(f"Refreshing fundamentals for {len(scope_tickers):,} funds from FMP…",
-                           expanded=True) as fund_box:
-                try:
-                    report = refresh_fundamentals_cache(scope_tickers)
-                except FundamentalsCoverageError as exc:
-                    fund_box.update(label=f"Fundamentals refresh refused: {exc}", state="error")
-                    st.stop()
-                fund_box.update(
-                    label=(f"Fundamentals refreshed — {report['any_field']:,} of "
-                           f"{report['total']:,} funds have data."),
-                    state="complete", expanded=False,
-                )
-            notes.append(f"Fundamentals refreshed: {report['any_field']:,} of "
-                         f"{report['total']:,} funds have data.")
-        for key in ("price_load", "scoring", "target_weights", "opt_diagnostics",
-                    "proposed_trades", "explanation"):
+            notes.append(f"FMP returned no data for: {', '.join(summary.failed)}. Loading "
+                         f"will halt if any of them is a strategy fund.")
+        for key in ("price_load", "target_weights", "proposed_trades", "explanation"):
             st.session_state[key] = None
         st.session_state["refresh_notes"] = notes
         st.rerun()
 
-    if st.button(
-        "Load price matrix",
-        type="primary" if data_current else "secondary",
-        disabled=not data_current,
-        help="Locked until prices and fundamentals are current — refresh first.",
-    ):
-        import time as _time
-        with st.status("Loading price matrix…", expanded=True) as load_status:
-            _prog = st.progress(0, text="Preparing…")
-            try:
-                _t0 = _time.perf_counter()
-                _prog.progress(35, text="Reading the adjusted price panel…")
-                load = collect_prices(policy, processed_dir=DEFAULT_PROCESSED_DIR)
-                _elapsed = _time.perf_counter() - _t0
-                _prog.progress(70, text=f"Applied quality filter · {load.n_tickers} funds survived")
-                st.session_state["price_load"] = load
-                for k in ("scoring", "target_weights", "opt_diagnostics",
-                          "proposed_trades", "explanation"):
-                    st.session_state[k] = None
-                _prog.progress(100, text=f"Loaded in {_elapsed:.2f}s")
-                load_status.update(
-                    label=(
-                        f"Loaded `{load.source}` — {load.n_tickers} funds, "
-                        f"{load.start_date:%Y-%m-%d} → {load.end_date:%Y-%m-%d} "
-                        f"({_elapsed:.2f}s)"
-                    ),
-                    state="complete", expanded=False,
-                )
-            except (FileNotFoundError, ValueError, StalePriceDataError, RawPriceBasisError) as exc:
-                st.session_state["price_load"] = None
-                _prog.progress(100, text="Failed")
-                load_status.update(label=f"Load failed: {exc}", state="error", expanded=True)
+    if st.button("Load prices", type="primary" if price_status.is_current else "secondary",
+                 disabled=not price_status.is_current,
+                 help="Locked until prices are current — refresh first."):
+        try:
+            load = collect_prices(policy, processed_dir=DEFAULT_PROCESSED_DIR)
+            st.session_state["price_load"] = load
+            for k in ("proposed_trades", "explanation"):
+                st.session_state[k] = None
+            st.success(f"Loaded `{load.source}` — {load.n_tickers} funds, "
+                       f"{load.start_date:%Y-%m-%d} → {load.end_date:%Y-%m-%d}.")
+        except (FileNotFoundError, MissingFundError, StalePriceDataError,
+                RawPriceBasisError) as exc:
+            st.session_state["price_load"] = None
+            st.error(f"Load failed: {exc}")
 
     load = st.session_state.get("price_load")
     if load is not None:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Funds", load.n_tickers)
-        c2.metric("Trading days", len(load.prices))
-        c3.metric("Start", f"{load.start_date:%Y-%m-%d}")
-        c4.metric("End", f"{load.end_date:%Y-%m-%d}")
-
-        with st.expander(f"Why {load.n_tickers} funds, not more? · click to see the funnel",
-                         expanded=False):
-            n_stale = len(getattr(load, "excluded_stale", {}) or {})
-            n_after_quality = load.n_tickers + n_stale
-            n_panel = price_status.n_tickers
-            funnel_rows = [(
-                "1. Download scope", f"{len(scope_tickers):,}", "",
-                "Curated list" if scope == fmp_prices.SCOPE_CURATED
-                else "Full ETF universe (NASDAQ ETF list plus the curated list)",
-            )]
-            if n_panel is not None:
-                funnel_rows.append((
-                    "2. In the FMP price panel", f"{n_panel:,}",
-                    f"{n_panel - len(scope_tickers):+,}",
-                    "Funds FMP has dividend-adjusted history for (the panel may hold a "
-                    "wider scope from an earlier full-universe refresh).",
-                ))
-                funnel_rows.append((
-                    "3. Passed quality filter", f"{n_after_quality:,}",
-                    f"{n_after_quality - n_panel:+,}",
-                    f"Fewer than {policy.factor_lookbacks.momentum} days of history, or "
-                    f"10% or more missing bars, in the 5-year window.",
-                ))
-            if n_stale:
-                funnel_rows.append((
-                    "3b. Passed staleness screen", f"{load.n_tickers:,}", f"-{n_stale:,}",
-                    f"Stopped printing (no bar in the last 7 days); forward-filling them "
-                    f"would read as near-zero volatility. Dropped: "
-                    f"{', '.join(sorted(load.excluded_stale)[:10])}"
-                    f"{' …' if n_stale > 10 else ''}",
-                ))
-            funnel_rows.append((
-                "4. Ready for Step 3", f"{load.n_tickers:,}", "",
-                "Step 3 then keeps the curated list only and drops leveraged, inverse "
-                "and unhealthy series before scoring.",
-            ))
-            st.dataframe(
-                pd.DataFrame(funnel_rows, columns=["Stage", "Funds", "Change", "Reason"]),
-                hide_index=True, use_container_width=True,
-                column_config={
-                    "Stage": st.column_config.TextColumn(width="medium"),
-                    "Funds": st.column_config.TextColumn(width="small"),
-                    "Change": st.column_config.TextColumn(width="small"),
-                    "Reason": st.column_config.TextColumn(width="large"),
-                },
-            )
-        with st.expander("Latest prices (last 5 rows, first 10 funds)"):
-            st.dataframe(load.prices.iloc[-5:, :10])
+        last = load.prices.iloc[-1]
+        perf = pd.DataFrame({
+            "Fund": [f.name for f in policy.funds],
+            "Last close (USD)": [last[f.ticker] for f in policy.funds],
+            **{label: [load.prices[f.ticker].iloc[-1]
+                       / load.prices[f.ticker].asof(load.end_date - offset) - 1
+                       for f in policy.funds]
+               for label, offset in (("1 month", pd.DateOffset(months=1)),
+                                     ("1 year", pd.DateOffset(years=1)),
+                                     ("3 years", pd.DateOffset(years=3)))},
+        }, index=[f.ticker for f in policy.funds])
+        st.dataframe(perf, use_container_width=True, column_config={
+            "Last close (USD)": st.column_config.NumberColumn(format="$%.2f"),
+            **{c: st.column_config.NumberColumn(format="percent")
+               for c in ("1 month", "1 year", "3 years")},
+        })
+        st.caption("Total return to the last close, dividend-adjusted, USD. "
+                   f"{policy.benchmark.ticker} is the benchmark.")
 
 
-with tab_optimize:
-    st.header("Step 3 — score factors + optimise")
+with tab_target:
+    st.header("Step 3 — target and drift")
+    targets = target_weights(policy)
+    st.session_state["target_weights"] = targets
     st.markdown(
-        f"Applies factor blend "
-        f"({', '.join(f'{n}={w:.0%}' for n, w in policy.factor_weights.as_dict().items())}) "
-        f"and runs the selected optimiser. Weight bounds "
-        f"`{policy.min_weight:.0%}`–`{policy.max_weight:.0%}` per position; "
-        f"target `{policy.num_positions}` positions."
+        "The strategy holds fixed weights; there is no scoring or optimiser. A "
+        f"rebalance is due when a fund is more than **{policy.drift_threshold:.0%}** "
+        "from target, when no target fund is held, or when the account holds funds "
+        "outside the strategy."
     )
-
-    load = st.session_state.get("price_load")
-    if load is None:
-        st.info("Load the price matrix in tab 2 first.")
+    snap = st.session_state.get("ib_snapshot")
+    check = check_drift(snap, policy) if snap is not None else None
+    st.dataframe(pd.DataFrame({
+        "Fund": [h.fund.name for h in policy.holdings],
+        "ISIN": [h.fund.isin for h in policy.holdings],
+        "Target": targets.values,
+        "Current": check.current.values if check is not None else [None] * len(targets),
+        "Drift": check.drift.values if check is not None else [None] * len(targets),
+    }, index=targets.index), use_container_width=True, column_config={
+        c: st.column_config.NumberColumn(format="percent") for c in ("Target", "Current", "Drift")
+    })
+    if check is None:
+        st.info("Pull the live snapshot in tab 1 to see current weights and drift.")
+    elif check.needs_rebalance:
+        st.warning("Rebalance due: " + "; ".join(check.reasons) + ".")
     else:
-        c1, c2 = st.columns([1, 2])
-        with c1:
-            optimizer_type = st.selectbox(
-                "Optimiser",
-                ["rankbased", "mvo", "minvar", "simple"],
-                help=(
-                    "rankbased = exponential rank weights. This is the live "
-                    "strategy and what the tech document tests. "
-                    "mvo = Robust Mean-Variance. minvar = Min-variance. "
-                    "simple = equal-weight top N. The last three are "
-                    "available but unvalidated."
-                ),
-            )
-        with c2:
-            st.caption(
-                "`rankbased` is the canonical strategy — exponential rank "
-                "weights, documented and walk-forward tested in "
-                "`docs/TECHNICAL_INVESTMENT_DOCUMENT.pdf`. The other three "
-                "are exploratory: no backtest in this repo supports them. "
-                "Changing this changes the strategy."
-            )
-
-        if st.button("Score + optimise", type="primary"):
-            with st.spinner("Scoring factors + running optimiser…"):
-                try:
-                    # Load fundamentals cache so ValueFactor gets real data
-                    # (yield + expense ratio blend). If the cache is missing
-                    # or empty the value factor silently drops with its
-                    # weight redistributed — but that's the whole point of
-                    # T1.1, so surface it as a warning below.
-                    expense_ratios, dividend_yields = load_fundamentals_series()
-                    scoring = score_factors(
-                        load.prices, policy,
-                        expense_ratios=expense_ratios,
-                        dividend_yields=dividend_yields,
-                    )
-                    weights = optimize_portfolio(
-                        scoring, load.prices, policy, optimizer_type=optimizer_type,
-                    )
-                    diagnostics = {
-                        "vol": portfolio_volatility(weights, load.prices),
-                        "hhi": portfolio_hhi(weights),
-                        "max_weight": float(weights.max()),
-                        "min_weight": float(weights[weights > 0].min()),
-                        "optimizer_type": optimizer_type,
-                        "active_weights": scoring.active_weights,
-                    }
-                    st.session_state["scoring"] = scoring
-                    st.session_state["target_weights"] = weights
-                    st.session_state["opt_diagnostics"] = diagnostics
-                    for k in ("proposed_trades", "explanation"):
-                        st.session_state[k] = None
-                    st.success(
-                        f"Target portfolio built — {len(weights)} positions, "
-                        f"HHI {diagnostics['hhi']:.4f}."
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    st.error(f"Optimisation failed: {exc}")
-
-    weights = st.session_state.get("target_weights")
-    diag = st.session_state.get("opt_diagnostics")
-    scoring = st.session_state.get("scoring")
-    if weights is not None and diag is not None:
-        st.divider()
-        st.subheader("Target portfolio")
-
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Positions", len(weights))
-        m2.metric("Max weight", f"{diag['max_weight']:.2%}")
-        m3.metric("Min weight", f"{diag['min_weight']:.2%}")
-        m4.metric("HHI", f"{diag['hhi']:.4f}")
-        vol_display = "—" if diag["vol"] != diag["vol"] else f"{diag['vol']:.1%}"
-        m5.metric("Ex-ante vol", vol_display)
-
-        aw = diag["active_weights"]
-        if set(aw.keys()) != set(policy.factor_weights.as_dict().keys()):
-            st.caption(
-                "⚠️ Value factor skipped (no expense-ratio data). Weights used: "
-                + ", ".join(f"{n}={w:.0%}" for n, w in aw.items())
-            )
-
-        holdings = pd.DataFrame({
-            "ticker": weights.index,
-            "target_weight": weights.values,
-        }).sort_values("target_weight", ascending=False).reset_index(drop=True)
-
-        if scoring is not None:
-            factor_cols = list(scoring.factor_scores.columns)
-            for col in factor_cols:
-                holdings[f"score_{col}"] = holdings["ticker"].map(
-                    scoring.factor_scores[col]
-                )
-
-        st.dataframe(
-            holdings,
-            hide_index=True,
-            use_container_width=True,
-            column_config={
-                "target_weight": st.column_config.NumberColumn(format="%.2f%%"),
-                **{
-                    f"score_{c}": st.column_config.NumberColumn(format="%.2f")
-                    for c in (scoring.factor_scores.columns if scoring else [])
-                },
-            },
-        )
+        st.success(f"No rebalance due: largest drift {check.max_abs_drift:.1%}, inside the "
+                   f"{policy.drift_threshold:.0%} band.")
 
 
 with tab_propose:
     st.header("Step 4 — proposed trades")
     st.markdown(
         "Blotter with **Buy** (fresh position), **Sell** (reduce / exit), and "
-        "**Extend** (add to existing). Every BUY / EXTEND gets a "
-        f"`{policy.trailing_stop_pct:.0%}` trailing stop; existing TRAILs on "
-        "held positions are never cancelled or rebased — Extends layer a new "
-        "TRAIL covering only the new shares."
+        "**Extend** (add to existing). "
+        + ("No trailing stops: none is attached to buys, and every existing stop is "
+           "cancelled before the sale it would otherwise exceed."
+           if policy.trailing_stop_pct == 0 else
+           f"Every BUY / EXTEND gets a `{policy.trailing_stop_pct:.0%}` trailing stop.")
     )
 
     snap = st.session_state.get("ib_snapshot")
     weights = st.session_state.get("target_weights")
-    scoring = st.session_state.get("scoring")
     cash_budget = float(st.session_state.get("cash_budget") or 0.0)
     # Target cash reserve overrides the policy default if the operator
     # set it in Step 1. This is what the operator actually controls when
     # sizing a rebalance — "how much cash do I want left when done."
     target_reserve = st.session_state.get("target_cash_reserve")
-    if target_reserve is not None:
-        # Substitute the operator's target into the frozen policy for
-        # this proposal only. dataclasses.replace() returns a fresh copy.
-        import dataclasses as _dc
-        effective_policy = _dc.replace(policy, cash_reserve=float(target_reserve))
-    else:
-        effective_policy = policy
+    base_reserve = float(target_reserve) if target_reserve is not None else policy.cash_reserve
+    withdrawal = float(st.session_state.get("planned_withdrawal") or 0.0)
+    # The operator's reserve plus any planned withdrawal, substituted into the
+    # frozen policy for this proposal only.
+    import dataclasses as _dc
+    effective_policy = _dc.replace(policy, cash_reserve=base_reserve + withdrawal)
 
     if snap is None:
         st.info("Pull the live snapshot in tab 1 first.")
     elif weights is None:
-        st.info("Run the optimiser in tab 3 first.")
+        st.info("Open tab 3 to set the target first.")
     else:
         deploy_surplus = st.checkbox(
             "Deploy surplus cash down to the reserve",
@@ -888,14 +687,12 @@ with tab_propose:
             if st.button("Generate proposal", type="primary"):
                 with st.spinner("Comparing target to live positions…"):
                     try:
-                        factor_scores = scoring.factor_scores if scoring is not None else None
                         load = st.session_state.get("price_load")
                         proposal = propose_trades(
-                            snapshot=snap,
+                            snapshot=strategy_snapshot(snap, policy),
                             target_weights=weights,
                             cash_budget=cash_budget,
                             policy=effective_policy,
-                            factor_scores=factor_scores,
                             prices=load.prices if load is not None else None,
                             deploy_surplus=deploy_surplus,
                         )
@@ -915,10 +712,13 @@ with tab_propose:
                 f"Comparing snapshot from {snap.timestamp:%Y-%m-%d %H:%M} "
                 f"against {len(weights)} target positions. "
                 f"Wire deposit: **\\${cash_budget:,.0f}**. "
-                f"Target cash reserve: "
+                f"Planned withdrawal: **\\${withdrawal:,.0f}** (kept in cash). "
+                + (f"Cash sleeve {policy.cash_sleeve.ticker} is left untouched and "
+                   f"outside the strategy book. " if policy.cash_sleeve is not None else "")
+                + f"Cash kept after the rebalance: "
                 f"**\\${effective_policy.cash_reserve:,.0f}** "
-                f"(from Step 1 · default from policy: "
-                f"\\${policy.cash_reserve:,.0f})."
+                f"(reserve \\${base_reserve:,.0f} + withdrawal \\${withdrawal:,.0f}; "
+                f"policy default reserve \\${policy.cash_reserve:,.0f})."
             )
 
     proposal = st.session_state.get("proposed_trades")
@@ -953,9 +753,9 @@ with tab_propose:
                   f"{proposal.turnover_pct_of_nav:.1%} of NAV")
         m4.metric("Est. cost", f"${proposal.total_est_cost:,.0f}")
         m5.metric("Positions after", f"{proposal.n_positions_after}",
-                  f"target {policy.num_positions}")
+                  f"target {len(policy.holdings)}")
         m6.metric("Cash after", f"${proposal.cash_after:,.0f}",
-                  f"reserve ${policy.cash_reserve:,.0f}")
+                  f"kept ${effective_policy.cash_reserve:,.0f}")
 
         # ────────────────────────────────────────────────────────
         # Warnings
@@ -1020,114 +820,18 @@ with tab_propose:
             )
 
         # ────────────────────────────────────────────────────────
-        # Composition — what am I buying, where, why
+        # What is being bought
         # ────────────────────────────────────────────────────────
-        incoming_tickers = [
-            t.ticker for t in proposal.trades
-            if t.action in (ACTION_BUY, ACTION_EXTEND)
-        ]
-        outgoing_tickers = [
-            t.ticker for t in proposal.trades
-            if t.action == ACTION_SELL
-        ]
-        metadata_map = {}
-        if incoming_tickers or outgoing_tickers:
-            factor_scores_df = scoring.factor_scores if scoring is not None else None
-            metadata_map = enrich_tickers(
-                list(set(incoming_tickers + outgoing_tickers)),
-                factor_scores=factor_scores_df,
-            )
-            # Persist for Step 5 narrator.
-            st.session_state["metadata_map"] = metadata_map
-
-        if incoming_tickers:
+        if any(t.action in (ACTION_BUY, ACTION_EXTEND) for t in proposal.trades):
             st.subheader("Buying into")
-
-            comp_rows = []
-            for tr in proposal.trades:
-                if tr.action not in (ACTION_BUY, ACTION_EXTEND):
-                    continue
-                m = metadata_map.get(tr.ticker)
-                comp_rows.append({
-                    "Ticker": tr.ticker,
-                    "Name": (m.name if m and m.name else "—"),
-                    "Geography": (m.geography if m else "—"),
-                    "Asset class": (m.asset_class if m else "—"),
-                    "Category": (m.category if m else "—"),
-                    "Dominant factor": (
-                        f"{m.dominant_factor} ({m.dominant_factor_score:+.2f})"
-                        if m and m.dominant_factor and m.dominant_factor_score is not None
-                        else "—"
-                    ),
-                    "Action": tr.action,
-                    "Notional": tr.delta_notional,
-                })
-            comp_df = pd.DataFrame(comp_rows).sort_values("Notional", ascending=False)
-            st.dataframe(
-                comp_df,
-                hide_index=True,
+            names = {f.ticker: f.name for f in policy.funds}
+            st.dataframe(pd.DataFrame([
+                {"Ticker": tr.ticker, "Fund": names.get(tr.ticker, "—"),
+                 "Action": tr.action, "Notional": tr.delta_notional}
+                for tr in proposal.trades if tr.action in (ACTION_BUY, ACTION_EXTEND)
+            ]).sort_values("Notional", ascending=False), hide_index=True,
                 use_container_width=True,
-                column_config={
-                    "Notional": st.column_config.NumberColumn(format="$%,.0f"),
-                },
-            )
-
-            # Rollup by geography
-            r1, r2 = st.columns(2)
-            geo_group = comp_df.groupby("Geography")["Notional"].sum().sort_values(
-                ascending=False,
-            )
-            with r1:
-                st.markdown("**Notional by geography**")
-                st.dataframe(
-                    geo_group.reset_index().rename(columns={"Notional": "Buy notional"}),
-                    hide_index=True,
-                    column_config={
-                        "Buy notional": st.column_config.NumberColumn(format="$%,.0f"),
-                    },
-                )
-
-            factor_group = comp_df.groupby("Dominant factor")["Notional"].sum().sort_values(
-                ascending=False,
-            )
-            with r2:
-                st.markdown("**Notional by dominant factor**")
-                st.dataframe(
-                    factor_group.reset_index().rename(
-                        columns={"Notional": "Buy notional"}
-                    ),
-                    hide_index=True,
-                    column_config={
-                        "Buy notional": st.column_config.NumberColumn(format="$%,.0f"),
-                    },
-                )
-
-        # ────────────────────────────────────────────────────────
-        # Factor exposure delta
-        # ────────────────────────────────────────────────────────
-        if proposal.factor_exposures:
-            st.subheader("Factor exposure — before → after")
-            exp_df = pd.DataFrame([
-                {"Factor": f.factor.title(), "Before": f.before,
-                 "After": f.after, "Δ": f.delta}
-                for f in proposal.factor_exposures
-            ])
-            st.dataframe(
-                exp_df,
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "Factor": st.column_config.TextColumn(width="medium"),
-                    "Before": st.column_config.NumberColumn(format="%+.2f"),
-                    "After": st.column_config.NumberColumn(format="%+.2f"),
-                    "Δ": st.column_config.NumberColumn(format="%+.2f"),
-                },
-            )
-            st.caption(
-                "Dollar-weighted mean of the per-ticker factor scores across the "
-                "portfolio, before vs after this rebalance. Positive delta = "
-                "portfolio tilts further toward the factor."
-            )
+                column_config={"Notional": st.column_config.NumberColumn(format="$%,.0f")})
 
         # ────────────────────────────────────────────────────────
         # Cash + investable summary
@@ -1135,8 +839,9 @@ with tab_propose:
         st.divider()
         st.caption(
             f"NAV before: **${snap.nav:,.0f}** · "
+            f"Cash sleeve (untouched): **${snap.nav - strategy_snapshot(snap, policy).nav:,.0f}** · "
             f"Cash budget: **${cash_budget:,.0f}** · "
-            f"Cash reserve: **${policy.cash_reserve:,.0f}** · "
+            f"Cash kept: **${effective_policy.cash_reserve:,.0f}** · "
             f"Investable NAV (target basket total): **${proposal.investable_nav:,.0f}**"
         )
 
@@ -1159,9 +864,8 @@ with tab_explain:
         # ────────────────────────────────────────────────────
         # Deterministic narration — always available
         # ────────────────────────────────────────────────────
-        metadata_map = st.session_state.get("metadata_map") or {}
         deterministic = narrate_proposal(
-            proposal, policy_name=policy.name, metadata=metadata_map,
+            proposal, policy_name=policy.name,
         )
         st.subheader("Deterministic summary")
         st.markdown(deterministic)
@@ -1209,7 +913,7 @@ with tab_explain:
             with c3:
                 st.caption(
                     "Claude is instructed to explain WHY the trades make sense "
-                    "given the factor tilts — not to invent numbers or propose "
+                    "given the strategy — not to invent numbers or propose "
                     "alternatives. If the model contradicts the deterministic "
                     "summary on a factual claim, trust the deterministic one."
                 )
@@ -1227,6 +931,7 @@ with tab_explain:
                             user_question=None,
                             model=model,
                             thinking_effort=_effort_kwarg,
+                            strategy_context=describe_strategy(policy),
                         )
                         st.session_state["llm_narration"] = llm_text
                     except Exception as exc:  # noqa: BLE001
@@ -1260,6 +965,7 @@ with tab_explain:
                             user_question=question,
                             model=model,
                             thinking_effort=_effort_kwarg,
+                            strategy_context=describe_strategy(policy),
                         )
                         # Keep a small Q&A log for the session.
                         qa_log = st.session_state.setdefault("qa_log", [])

@@ -18,7 +18,8 @@ import pytest
 
 from src.portfolio.execution import execute_proposal
 from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
-from src.portfolio.policy import FactorLookbacks, FactorWeights, SmartBetaPolicy
+from src.portfolio.policy import SmartBetaPolicy
+from tests.test_portfolio.policy_factory import make_policy
 from src.portfolio.proposal import (
     ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
     LongOnlyViolation, StopPlan, Trade, plan_stops, propose_trades,
@@ -29,15 +30,7 @@ pytestmark = pytest.mark.unit
 
 
 def _policy() -> SmartBetaPolicy:
-    return SmartBetaPolicy(
-        name="long-only-test", version=1, num_positions=5,
-        min_weight=0.02, max_weight=0.30,
-        factor_weights=FactorWeights(0.35, 0.30, 0.20, 0.15),
-        factor_lookbacks=FactorLookbacks(252, 21, 252, 252, 60),
-        rebalance_frequency="bimonthly", drift_threshold=0.05,
-        trailing_stop_pct=0.10,
-        cash_reserve=0.0, risk_aversion=1.0,
-    )
+    return make_policy(name="long-only-test", trail=0.10, cash_reserve=0.0)
 
 
 def _pos(ticker: str, shares: float, price: float = 50.0) -> Position:

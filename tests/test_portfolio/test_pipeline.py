@@ -1,8 +1,7 @@
-"""Unit tests for src.portfolio.pipeline.
+"""Tests for the strategy's price load and its three halting guards.
 
-The pipeline is the deterministic core the applet drives — these tests
-pin the shape and invariants of every stage on a small synthetic universe
-so the applet cannot silently drift.
+Each guard is driven from the real entry point, ``collect_prices``, so a pass
+proves it fires on the path the applet uses.
 """
 
 from __future__ import annotations
@@ -11,184 +10,77 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.data_collection.fmp_prices import PANEL_FILENAME
 from src.portfolio.pipeline import (
-    PriceLoad,
-    ScoringResult,
+    MissingFundError,
+    RawPriceBasisError,
+    StalePriceDataError,
     collect_prices,
-    optimize_portfolio,
-    portfolio_hhi,
-    portfolio_volatility,
-    score_factors,
 )
-from src.portfolio.policy import load_policy
+from tests.test_portfolio.policy_factory import make_policy
+
+pytestmark = pytest.mark.unit
+
+POLICY = make_policy(tickers=("IWMO", "IWQU"))
+SYMBOLS = ["IWMO.L", "IWQU.L", "BMK.L"]
 
 
-@pytest.fixture
-def policy():
-    return load_policy()
+def _panel(end: pd.Timestamp | None = None, periods: int = 300) -> pd.DataFrame:
+    end = end if end is not None else pd.Timestamp.today().normalize()
+    idx = pd.bdate_range(end=end, periods=periods)
+    rng = np.random.default_rng(0)
+    data = {s: 100 * np.cumprod(1 + rng.normal(0, 0.01, periods)) for s in SYMBOLS}
+    data["OTHER.L"] = np.linspace(10, 20, periods)
+    return pd.DataFrame(data, index=idx)
 
 
-@pytest.fixture
-def synthetic_prices():
-    """500 days x 60 tickers of correlated random-walk prices, ending today.
-
-    The window ends on the most recent business day rather than a fixed date so
-    the frame stays FRESH as the calendar moves. ``collect_prices`` now enforces
-    a staleness gate (added 2026-09-12 after the live matrix was found 16 days
-    behind), and a fixture pinned to 2023 would trip that gate — making these
-    tests fail for a reason that has nothing to do with what they check, which
-    is cache-file priority and ticker counts.
-    """
-    np.random.seed(42)
-    dates = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=500)
-    n = 60
-    tickers = [f"ETF{i:03d}" for i in range(n)]
-    drift = np.random.uniform(0.0001, 0.0006, n)
-    vol = np.random.uniform(0.008, 0.020, n)
-    returns = np.random.randn(500, n) * vol + drift
-    prices = pd.DataFrame(
-        100 * (1 + returns).cumprod(axis=0),
-        index=dates,
-        columns=tickers,
-    )
-    return prices
+def _save(tmp_path, panel: pd.DataFrame):
+    panel.to_parquet(tmp_path / PANEL_FILENAME)
+    return tmp_path
 
 
-# ────────────────────────────────────────────────────────────────
-# collect_prices
-# ────────────────────────────────────────────────────────────────
-
-@pytest.mark.unit
-def test_collect_prices_reads_the_adjusted_panel(tmp_path, policy, synthetic_prices):
-    synthetic_prices.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
-    load = collect_prices(policy, processed_dir=tmp_path)
-    assert isinstance(load, PriceLoad)
-    assert load.source == "etf_prices_adjusted.parquet"
-    assert load.n_tickers == synthetic_prices.shape[1]
-    assert load.start_date <= load.end_date
+def test_loads_only_the_policy_funds_renamed_to_ib_tickers(tmp_path):
+    load = collect_prices(POLICY, _save(tmp_path, _panel()))
+    assert list(load.prices.columns) == ["IWMO", "IWQU", "BMK"]
+    assert load.n_tickers == 3 and not load.prices.isna().any().any()
 
 
-@pytest.mark.unit
-def test_collect_prices_missing_directory_raises(tmp_path, policy):
-    with pytest.raises(FileNotFoundError, match="No price panel"):
-        collect_prices(policy, processed_dir=tmp_path / "empty")
+def test_no_panel_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        collect_prices(POLICY, tmp_path)
 
 
-@pytest.mark.unit
-def test_collect_prices_rejects_tiny_universe(tmp_path, policy):
-    """Fewer than 20 usable tickers means we cannot score — raise clearly."""
-    tiny = pd.DataFrame(
-        np.random.rand(300, 10) + 100,
-        index=pd.bdate_range("2024-01-01", periods=300),
-        columns=[f"T{i}" for i in range(10)],
-    )
-    tiny.to_parquet(tmp_path / "etf_prices_adjusted.parquet")
-    with pytest.raises(ValueError, match="too small to score"):
-        collect_prices(policy, processed_dir=tmp_path)
+def test_missing_fund_halts(tmp_path):
+    with pytest.raises(MissingFundError, match="IWQU.L"):
+        collect_prices(POLICY, _save(tmp_path, _panel().drop(columns="IWQU.L")))
 
 
-# ────────────────────────────────────────────────────────────────
-# score_factors
-# ────────────────────────────────────────────────────────────────
-
-@pytest.mark.unit
-def test_score_factors_returns_all_active_factors(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    # No expense ratios provided → value dropped, weights redistribute.
-    assert set(scoring.active_weights.keys()) == {"momentum", "quality", "volatility"}
-    assert abs(sum(scoring.active_weights.values()) - 1.0) < 1e-6
-    assert set(scoring.factor_scores.columns) == {"momentum", "quality", "volatility"}
+def test_unadjusted_split_halts(tmp_path):
+    panel = _panel()
+    panel.iloc[-50:, panel.columns.get_loc("IWMO.L")] /= 4      # a 4:1 split never adjusted
+    with pytest.raises(RawPriceBasisError, match="IWMO"):
+        collect_prices(POLICY, _save(tmp_path, panel))
 
 
-@pytest.mark.unit
-def test_score_factors_includes_value_when_expense_ratios_provided(policy, synthetic_prices):
-    expense = pd.Series(
-        np.random.uniform(0.0005, 0.007, len(synthetic_prices.columns)),
-        index=synthetic_prices.columns,
-    )
-    scoring = score_factors(synthetic_prices, policy, expense_ratios=expense, use_curated=False)
-    assert "value" in scoring.active_weights
-    assert "value" in scoring.factor_scores.columns
-    # With value present, weights match the policy exactly.
-    assert scoring.active_weights == policy.factor_weights.as_dict()
+def test_a_move_in_a_fund_outside_the_policy_is_ignored(tmp_path):
+    panel = _panel()
+    panel.iloc[-50:, panel.columns.get_loc("OTHER.L")] /= 4
+    assert collect_prices(POLICY, _save(tmp_path, panel)).n_tickers == 3
 
 
-@pytest.mark.unit
-def test_score_factors_universe_excludes_none(policy, synthetic_prices):
-    """A synthetic universe with no leveraged tickers should survive intact."""
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    assert len(scoring.universe) == synthetic_prices.shape[1]
+def test_stale_panel_halts(tmp_path):
+    old_end = pd.Timestamp.today().normalize() - pd.Timedelta(days=16)
+    with pytest.raises(StalePriceDataError, match="16d"):
+        collect_prices(POLICY, _save(tmp_path, _panel(end=old_end)))
 
 
-@pytest.mark.unit
-def test_score_factors_missing_expense_ratios_imputed(policy, synthetic_prices):
-    """Partial expense ratios (some NaN) should not drop the value factor —
-    NaN entries fall back to the median."""
-    expense = pd.Series(
-        np.random.uniform(0.0005, 0.007, len(synthetic_prices.columns)),
-        index=synthetic_prices.columns,
-    )
-    expense.iloc[:20] = np.nan  # 20 unknowns
-    scoring = score_factors(synthetic_prices, policy, expense_ratios=expense, use_curated=False)
-    assert "value" in scoring.active_weights
+def test_one_fund_stopped_printing_halts_even_in_a_fresh_panel(tmp_path):
+    panel = _panel()
+    panel.iloc[-10:, panel.columns.get_loc("IWQU.L")] = np.nan
+    with pytest.raises(StalePriceDataError, match="IWQU"):
+        collect_prices(POLICY, _save(tmp_path, panel))
 
 
-# ────────────────────────────────────────────────────────────────
-# optimize_portfolio
-# ────────────────────────────────────────────────────────────────
-
-@pytest.mark.unit
-def test_optimize_rankbased_returns_target_positions(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    weights = optimize_portfolio(scoring, synthetic_prices, policy, optimizer_type="rankbased")
-    assert len(weights) == policy.num_positions
-    assert abs(weights.sum() - 1.0) < 1e-6
-    assert (weights >= 0).all()
-
-
-@pytest.mark.unit
-def test_optimize_rejects_unknown_optimizer(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    with pytest.raises(ValueError, match="Unknown optimizer_type"):
-        optimize_portfolio(scoring, synthetic_prices, policy, optimizer_type="bogus")
-
-
-@pytest.mark.unit
-def test_optimize_simple_returns_target_positions(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    weights = optimize_portfolio(scoring, synthetic_prices, policy, optimizer_type="simple")
-    assert len(weights) == policy.num_positions
-    assert abs(weights.sum() - 1.0) < 1e-6
-
-
-# ────────────────────────────────────────────────────────────────
-# portfolio_volatility / portfolio_hhi
-# ────────────────────────────────────────────────────────────────
-
-@pytest.mark.unit
-def test_portfolio_volatility_positive_finite(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    weights = optimize_portfolio(scoring, synthetic_prices, policy)
-    vol = portfolio_volatility(weights, synthetic_prices)
-    assert vol == vol  # not NaN
-    assert 0.0 < vol < 1.0
-
-
-@pytest.mark.unit
-def test_portfolio_hhi_bounds(policy, synthetic_prices):
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    weights = optimize_portfolio(scoring, synthetic_prices, policy)
-    hhi = portfolio_hhi(weights)
-    equal_weight_hhi = 1.0 / policy.num_positions
-    assert equal_weight_hhi <= hhi <= 1.0
-
-
-@pytest.mark.unit
-def test_portfolio_volatility_nan_when_ticker_missing(policy, synthetic_prices):
-    """If one target ticker has no price series, vol is NaN, not a lie."""
-    scoring = score_factors(synthetic_prices, policy, use_curated=False)
-    weights = optimize_portfolio(scoring, synthetic_prices, policy)
-    # Rename one column in prices so the ticker is not found.
-    prices_short = synthetic_prices.rename(columns={weights.index[0]: "ZZZ_MISSING"})
-    vol = portfolio_volatility(weights, prices_short)
-    assert vol != vol  # NaN
+def test_long_weekend_lag_is_tolerated(tmp_path):
+    end = pd.Timestamp.today().normalize() - pd.Timedelta(days=4)
+    assert collect_prices(POLICY, _save(tmp_path, _panel(end=end))).n_tickers == 3

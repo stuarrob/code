@@ -15,11 +15,11 @@ defect classes that can be found mechanically:
      nobody has watched fire is a guard that may be unreachable, which is what
      happened to the per-ticker staleness check: it sat after a ``.ffill()``
      that erased the evidence and could never trigger.
-  C. **Unguarded price basis** — a panel the live loader can pick that carries
-     moves no real fund makes, and that the live defences would let through.
-     Unadjusted splits put VGT at -87% in a single session and nothing noticed
-     for five months. The check drives the loader's basis guard and the hygiene
-     screen on the real panels, so it proves the defences fire.
+  C. **Unguarded price basis** — a stored panel that carries moves no real fund
+     makes and that the loader's basis guard would let through. Unadjusted
+     splits put VGT at -87% in a single session and nothing noticed for five
+     months. The check drives the guard on the real panel, so it proves the
+     defence fires.
   D. **Orphan artefacts and unreachable code** — figures no document includes,
      data nothing names, modules that neither ``app.py`` nor a tool in
      ``scripts/`` can reach, and tests that exercise only such modules.
@@ -40,7 +40,6 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
-import logging
 import re
 import subprocess
 import sys
@@ -203,25 +202,19 @@ def check_untested_guards(report: Report) -> None:
 
 
 def check_price_panels(report: Report) -> None:
-    """Flag impossible moves that the live price defences would let through.
+    """Flag impossible moves that the live basis guard would let through.
 
-    Two defences stand between a stored panel and the factor scores. The
-    loader's basis guard (``pipeline._assert_total_return_basis``) refuses a
-    panel that looks raw; the hygiene screen
-    (``series_hygiene.flag_unhealthy_series``, as ``score_factors`` calls it)
-    drops individual series carrying an unadjusted split. This check drives
-    both on every panel the loader can pick, rather than re-deriving them, so a
-    clean result proves the defences fire on the real data.
-
-    A panel the guard refuses cannot be scored, so it is safe by construction.
-    A panel the guard accepts is flagged only for moves the hygiene screen
-    misses — those are the ones the live path would score.
+    The loader's basis guard (``pipeline._assert_total_return_basis``) refuses
+    a panel in which any fund moves more than ``_IMPOSSIBLE_DAILY_MOVE`` in one
+    session. This check drives the guard on the stored panel rather than
+    re-deriving it, so a clean result proves the guard fires on the real data:
+    a panel the guard refuses can never be traded on; a panel it accepts is
+    flagged if it still holds such a move.
     """
     try:
         import pandas as pd
 
-        from src.data_collection.etf_filters import is_leveraged_etf
-        from src.data_collection.series_hygiene import flag_unhealthy_series
+        from src.data_collection.fmp_prices import DEFAULT_PROCESSED_DIR, PANEL_FILENAME
         from src.portfolio import pipeline
     except ModuleNotFoundError as exc:
         report.bad_panels.append(Finding(
@@ -231,40 +224,24 @@ def check_price_panels(report: Report) -> None:
         ))
         return
 
-    for name in pipeline._PROCESSED_FILENAMES:
-        path = pipeline.DEFAULT_PROCESSED_DIR / name
-        if not path.exists():
-            continue
-        prices = pd.read_parquet(path)
-        try:
-            pipeline._assert_total_return_basis(prices, source=name)
-        except pipeline.RawPriceBasisError:
-            continue  # refused on load: the live path can never score it
-        # The screen logs every flagged ticker; the audit reports only misses.
-        logging.disable(logging.WARNING)
-        try:
-            caught = set(flag_unhealthy_series(prices, drop_stale=True))
-        finally:
-            logging.disable(logging.NOTSET)
-        ordinary = [
-            c for c in prices.columns
-            if isinstance(c, str) and not is_leveraged_etf(c)
-        ]
-        moves = prices[ordinary].pct_change(fill_method=None).abs() \
-            > pipeline._IMPOSSIBLE_DAILY_MOVE
-        uncaught = sorted(set(moves.columns[moves.any()]) - caught)
-        if uncaught:
-            report.bad_panels.append(Finding(
-                kind="unguarded-basis",
-                subject=name,
-                detail=(
-                    f"{len(uncaught)} ordinary funds move more than "
-                    f"{pipeline._IMPOSSIBLE_DAILY_MOVE:.0%} in one session and pass "
-                    f"both the loader's basis guard and the hygiene screen: "
-                    f"{', '.join(uncaught[:10])}{' ...' if len(uncaught) > 10 else ''}. "
-                    f"The live path would score them"
-                ),
-            ))
+    path = DEFAULT_PROCESSED_DIR / PANEL_FILENAME
+    if not path.exists():
+        return
+    prices = pd.read_parquet(path)
+    try:
+        pipeline._assert_total_return_basis(prices, source=PANEL_FILENAME)
+    except pipeline.RawPriceBasisError:
+        return  # refused on load: the live path can never trade on it
+    moves = prices.pct_change(fill_method=None).abs() > pipeline._IMPOSSIBLE_DAILY_MOVE
+    uncaught = sorted(moves.columns[moves.any()])
+    if uncaught:
+        report.bad_panels.append(Finding(
+            kind="unguarded-basis",
+            subject=PANEL_FILENAME,
+            detail=(f"{', '.join(uncaught)} move more than "
+                    f"{pipeline._IMPOSSIBLE_DAILY_MOVE:.0%} in one session and pass the "
+                    f"loader's basis guard"),
+        ))
 
 
 def check_orphan_artefacts(report: Report) -> None:
@@ -380,10 +357,6 @@ def check_reachability(report: Report) -> None:
     however correct or well tested — correct-but-unused reads as live code,
     which is the worse case. A test that imports nothing reachable tests nothing
     the system runs (test 2).
-
-    Parked strategy ideas are exempt by operator decision (2026-09-15): the FX
-    options and leveraged sleeves are kept as unproven ideas, not live code, so
-    they are neither flagged nor counted as part of the system.
 
     Whether each script is a genuine tool rather than a finished one-off is not
     mechanically checkable; that stays with the reviewer.

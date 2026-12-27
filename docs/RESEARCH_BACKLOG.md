@@ -7,9 +7,9 @@ here.
 ## Governing rules
 
 - **No magical thinking on the knobs.** Every numeric parameter in
-  [configs/etf_smart_beta.toml](../configs/etf_smart_beta.toml) — factor weights, position
-  count, weight bounds, drift threshold, stop distances, lookback windows — must trace to
-  published research or to a backtest recorded in the technical investment document. A
+  [configs/etf_smart_beta.toml](../configs/etf_smart_beta.toml) — fund weights, drift
+  threshold, stop distance, cash reserve — must trace to published research or to a
+  backtest recorded in the technical investment document. A
   parameter whose provenance is "seemed reasonable" belongs on this list.
 - **Where research runs.** Scripts, notebooks and intermediate panels live in the research
   workspace, `~/trade_data/ETFTrader/research/`, never in the repo. A number that reaches a

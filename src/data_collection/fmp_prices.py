@@ -2,11 +2,11 @@
 
 Interactive Brokers is used for the account and for orders, never for prices
 (operator decision 2026-09-15). This module keeps a per-ticker cache of FMP's
-``historical-price-eod/dividend-adjusted`` series and builds the wide panel the
-pipeline loads, ``processed/etf_prices_adjusted.parquet``.
+``historical-price-eod/dividend-adjusted`` series for the funds the policy names
+and builds the wide panel the pipeline loads, ``processed/etf_prices_adjusted.parquet``.
 
-Dates are US exchange session dates, tz-naive, one row per trading day of the
-calendar reference (SPY).
+Columns are FMP symbols (``IWMO.L`` is the LSE USD line). Dates are tz-naive,
+one row per trading day of the calendar reference (the policy benchmark).
 
 Why a refresh re-checks history
 -------------------------------
@@ -20,10 +20,10 @@ FMP's one-cent rounding, the ticker's full history is fetched again.
 
 Freshness
 ---------
-The panel is current when its last bar reaches the most recent session whose
-end-of-day bar should be published, or when a refresh has already asked FMP
-since that point (so an exchange holiday cannot force refreshes forever).
-Exchange holidays are not modelled.
+The panel is current when it holds every fund asked for and its last bar
+reaches the most recent weekday whose end-of-day bar should be published, or
+when a refresh has already asked FMP since that point (so an exchange holiday
+cannot force refreshes forever). Exchange holidays are not modelled.
 """
 
 from __future__ import annotations
@@ -53,11 +53,7 @@ DATA_ROOT = Path.home() / "trade_data" / "ETFTrader"
 DEFAULT_CACHE_DIR = DATA_ROOT / "fmp_adjusted"
 DEFAULT_PROCESSED_DIR = DATA_ROOT / "processed"
 PANEL_FILENAME = "etf_prices_adjusted.parquet"
-DOLLAR_VOLUME_FILENAME = "etf_dollar_volume.parquet"
 STATE_FILENAME = "price_refresh_state.json"
-
-SCOPE_CURATED = "curated"
-SCOPE_FULL = "full"
 
 # First date requested for a new ticker. Matches the research panel the
 # technical document's results ran on, so a rebuilt panel spans the same window.
@@ -70,11 +66,9 @@ OVERLAP_DAYS = 14
 # full history is re-fetched. A smaller rescale is below the data's own precision.
 RESCALE_TOLERANCE = 0.011
 # When a session's end-of-day bar is assumed to be published: two hours after
-# the 16:00 ET close. An assumption, not verified against FMP documentation; a
+# the 16:00 ET New York close, which is also after the 16:30 London close. An assumption, not verified against FMP documentation; a
 # late publication only means "current" arrives at the next refresh.
 EOD_PUBLISHED_ET = time(18, 0)
-# The fund whose trading days define the panel calendar. It is in both scopes.
-CALENDAR_REFERENCE = "SPY"
 DEFAULT_WORKERS = 5
 REQUEST_TIMEOUT_SEC = 45.0
 MAX_ATTEMPTS = 3
@@ -95,7 +89,7 @@ class FmpPriceError(RuntimeError):
     """Raised when a refresh cannot produce a trustworthy panel.
 
     Deliberately fatal: a panel built with no API key, or without its calendar
-    reference, would load and score on data nobody checked.
+    reference, would load and be traded on data nobody checked.
     """
 
 
@@ -116,7 +110,7 @@ class TickerRefresh:
 
 @dataclass(frozen=True)
 class PriceDataStatus:
-    """Whether the price panel is current enough to score.
+    """Whether the price panel is current enough to load.
 
     Attributes:
         is_current: True if loading and scoring may proceed.
@@ -124,7 +118,6 @@ class PriceDataStatus:
         expected_session: most recent session whose bar should be published.
         panel_end: last bar in the panel, or None if there is no panel.
         n_tickers: funds in the panel at the last refresh, or None if unknown.
-        scope: download scope of the last refresh, or None if never refreshed.
         refreshed_at: when the last refresh started (US/Eastern), or None.
     """
 
@@ -133,7 +126,6 @@ class PriceDataStatus:
     expected_session: pd.Timestamp
     panel_end: Optional[pd.Timestamp] = None
     n_tickers: Optional[int] = None
-    scope: Optional[str] = None
     refreshed_at: Optional[datetime] = None
 
 
@@ -142,8 +134,7 @@ class RefreshSummary:
     """Outcome of :func:`refresh_prices`.
 
     Attributes:
-        scope: download scope refreshed.
-        n_requested: tickers asked for (the scope plus the calendar reference).
+        n_requested: symbols asked for (including the calendar reference).
         counts: number of tickers per action.
         failed: tickers FMP returned nothing usable for.
         panel_end: last bar in the rebuilt panel.
@@ -151,35 +142,12 @@ class RefreshSummary:
         elapsed_sec: wall-clock duration in seconds.
     """
 
-    scope: str
     n_requested: int
     counts: dict[str, int]
     failed: tuple[str, ...]
     panel_end: pd.Timestamp
     n_panel_tickers: int
     elapsed_sec: float
-
-
-def universe_tickers(scope: str) -> list[str]:
-    """Tickers to download for a scope.
-
-    Args:
-        scope: ``SCOPE_CURATED`` (the list the strategy scores) or ``SCOPE_FULL``
-            (the NASDAQ ETF list plus the curated list, for research).
-
-    Returns:
-        Sorted ticker list.
-
-    Raises:
-        ValueError: on an unknown scope.
-    """
-    from src.data_collection.comprehensive_etf_list import get_all_tickers, load_full_universe
-
-    if scope == SCOPE_CURATED:
-        return sorted(get_all_tickers())
-    if scope == SCOPE_FULL:
-        return sorted(load_full_universe()[0])
-    raise ValueError(f"unknown download scope: {scope!r}")
 
 
 def expected_last_session(now: Optional[datetime] = None) -> pd.Timestamp:
@@ -355,45 +323,37 @@ def refresh_ticker(
     return TickerRefresh(ticker, ACTION_APPENDED, len(combined))
 
 
-def build_panels(
-    tickers: list[str], cache_dir: Path = DEFAULT_CACHE_DIR,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Assemble the adjusted-close and dollar-volume panels from the per-ticker cache.
+def build_panel(
+    symbols: list[str], calendar_reference: str, cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> pd.DataFrame:
+    """Assemble the adjusted-close panel from the per-symbol cache.
 
     Args:
-        tickers: funds to include; those with no cache file are skipped.
-        cache_dir: directory of per-ticker parquet files.
+        symbols: FMP symbols to include; those with no cache file are skipped.
+        calendar_reference: symbol whose trading days define the rows.
+        cache_dir: directory of per-symbol parquet files.
 
     Returns:
-        ``(closes, dollar_volume)``, both dates x tickers on the trading days of
-        :data:`CALENDAR_REFERENCE`. Dollar volume is adjusted close x volume, the
-        point-in-time liquidity input of the rules universe.
+        Dates x symbols, adjusted closes, on the reference's trading days.
 
     Raises:
         FmpPriceError: if the calendar reference has no cached history.
     """
     closes: dict[str, pd.Series] = {}
-    dollars: dict[str, pd.Series] = {}
-    for ticker in tickers:
-        cached = _read_cache(Path(cache_dir) / f"{ticker}.parquet")
+    for symbol in symbols:
+        cached = _read_cache(Path(cache_dir) / f"{symbol}.parquet")
         if cached is not None:
-            closes[ticker] = cached["adj_close"]
-            dollars[ticker] = cached["adj_close"] * cached["volume"]
-    if CALENDAR_REFERENCE not in closes:
+            closes[symbol] = cached["adj_close"]
+    if calendar_reference not in closes:
         raise FmpPriceError(
-            f"{CALENDAR_REFERENCE} has no cached history, so the panel has no market "
+            f"{calendar_reference} has no cached history, so the panel has no market "
             f"calendar; it was not built"
         )
     panel = pd.DataFrame(closes).sort_index()
-    panel, dropped = restrict_to_trading_days(panel, reference=CALENDAR_REFERENCE)
+    panel, dropped = restrict_to_trading_days(panel, reference=calendar_reference)
     if dropped:
         logger.info("dropped %d non-market rows from the price panel", dropped)
-    return panel, pd.DataFrame(dollars).reindex(panel.index)
-
-
-def build_panel(tickers: list[str], cache_dir: Path = DEFAULT_CACHE_DIR) -> pd.DataFrame:
-    """The adjusted-close panel alone; see :func:`build_panels`."""
-    return build_panels(tickers, cache_dir)[0]
+    return panel
 
 
 def _read_state(processed_dir: Path) -> dict:
@@ -409,8 +369,8 @@ def _read_state(processed_dir: Path) -> dict:
 
 
 def refresh_prices(
-    tickers: list[str],
-    scope: str,
+    symbols: list[str],
+    calendar_reference: str,
     api_key: Optional[str] = None,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     processed_dir: Path = DEFAULT_PROCESSED_DIR,
@@ -419,36 +379,36 @@ def refresh_prices(
     progress_callback: Optional[ProgressCallback] = None,
     fetch: Fetcher = fetch_adjusted,
 ) -> RefreshSummary:
-    """Refresh the per-ticker cache from FMP and rebuild the adjusted panel.
+    """Refresh the per-symbol cache from FMP and rebuild the adjusted panel.
 
-    The progress callback is called from the calling thread, so a Streamlit
+    The panel holds exactly ``symbols`` plus the calendar reference. The
+    progress callback is called from the calling thread, so a Streamlit
     progress bar can be updated from it.
 
     Args:
-        tickers: funds to refresh; the calendar reference is always added.
-        scope: ``SCOPE_CURATED`` or ``SCOPE_FULL``, recorded with the refresh.
+        symbols: FMP symbols to refresh.
+        calendar_reference: symbol whose trading days define the panel rows;
+            always refreshed.
         api_key: FMP key; defaults to the ``FMP_API_KEY`` environment variable.
-        cache_dir: directory of per-ticker parquet files.
+        cache_dir: directory of per-symbol parquet files.
         processed_dir: where the panel and the refresh record are written.
         workers: parallel requests.
         now: evaluation time, for tests; defaults to the current time.
-        progress_callback: ``(done, total, ticker)``.
+        progress_callback: ``(done, total, symbol)``.
         fetch: fetch function, injectable for tests.
 
     Returns:
         :class:`RefreshSummary`.
 
     Raises:
-        ValueError: on an unknown scope.
         FmpPriceError: with no API key, or if the calendar reference fails.
     """
-    if scope not in (SCOPE_CURATED, SCOPE_FULL):
-        raise ValueError(f"unknown download scope: {scope!r}")
     key = api_key or os.environ.get("FMP_API_KEY")
     if not key:
         raise FmpPriceError("FMP_API_KEY is not set — add it to .env")
 
-    wanted = sorted({t.upper() for t in tickers} | {CALENDAR_REFERENCE})
+    wanted = sorted({s.upper() for s in symbols} | {calendar_reference.upper()})
+    reference = calendar_reference.upper()
     started = now.astimezone(ET) if now is not None else datetime.now(ET)
     expected = expected_last_session(started)
     cache_dir = Path(cache_dir)
@@ -471,15 +431,14 @@ def refresh_prices(
             if progress_callback is not None:
                 progress_callback(done, len(wanted), ticker)
 
-    if results[CALENDAR_REFERENCE].action == ACTION_FAILED:
+    if results[reference].action == ACTION_FAILED:
         raise FmpPriceError(
-            f"{CALENDAR_REFERENCE} could not be fetched from FMP — the panel has no "
+            f"{reference} could not be fetched from FMP — the panel has no "
             f"market calendar, so it was not rebuilt"
         )
 
-    panel, dollar_volume = build_panels(wanted, cache_dir)
+    panel = build_panel(wanted, reference, cache_dir)
     _write_atomic(panel, processed_dir / PANEL_FILENAME)
-    _write_atomic(dollar_volume, processed_dir / DOLLAR_VOLUME_FILENAME)
 
     counts: dict[str, int] = {}
     for result in results.values():
@@ -487,7 +446,7 @@ def refresh_prices(
     failed = tuple(sorted(t for t, r in results.items() if r.action == ACTION_FAILED))
     panel_end = pd.Timestamp(panel.index.max())
     state = {
-        "scope": scope,
+        "symbols": wanted,
         "refreshed_at": started.isoformat(),
         "expected_session": expected.strftime("%Y-%m-%d"),
         "panel_end": panel_end.strftime("%Y-%m-%d"),
@@ -498,36 +457,35 @@ def refresh_prices(
     (processed_dir / STATE_FILENAME).write_text(json.dumps(state, indent=2), encoding="utf-8")
 
     summary = RefreshSummary(
-        scope=scope, n_requested=len(wanted), counts=counts, failed=failed,
+        n_requested=len(wanted), counts=counts, failed=failed,
         panel_end=panel_end, n_panel_tickers=int(panel.shape[1]),
         elapsed_sec=_time.perf_counter() - t0,
     )
     logger.info(
-        "FMP refresh (%s): %d funds in %.0fs, panel %d funds to %s, %s",
-        scope, summary.n_requested, summary.elapsed_sec, summary.n_panel_tickers,
+        "FMP refresh: %d funds in %.0fs, panel %d funds to %s, %s",
+        summary.n_requested, summary.elapsed_sec, summary.n_panel_tickers,
         panel_end.date(), counts,
     )
     return summary
 
 
 def price_data_status(
-    scope: str,
+    symbols: list[str],
     processed_dir: Path = DEFAULT_PROCESSED_DIR,
     now: Optional[datetime] = None,
 ) -> PriceDataStatus:
-    """Decide whether the panel is current enough to load and score.
+    """Decide whether the panel is current enough to load.
 
     Args:
-        scope: download scope selected in the app.
+        symbols: FMP symbols the strategy needs.
         processed_dir: where the panel and the refresh record live.
         now: evaluation time, for tests; defaults to the current time.
 
     Returns:
         :class:`PriceDataStatus`. Not current when there is no panel, when the
-        panel was not built by an FMP refresh, when the full universe is
-        selected but the panel holds only the curated list, or when the last
-        bar is behind the last completed session and FMP has not been asked
-        since that session's bar was due.
+        panel was not built by an FMP refresh, when it lacks a needed symbol,
+        or when the last bar is behind the last completed session and FMP has
+        not been asked since that session's bar was due.
     """
     now_et = now.astimezone(ET) if now is not None else datetime.now(ET)
     expected = expected_last_session(now_et)
@@ -535,24 +493,24 @@ def price_data_status(
     state = _read_state(processed_dir)
     refreshed_at = (datetime.fromisoformat(state["refreshed_at"])
                     if state.get("refreshed_at") else None)
-    last_scope = state.get("scope")
     common = dict(expected_session=expected, n_tickers=state.get("n_tickers"),
-                  scope=last_scope, refreshed_at=refreshed_at)
+                  refreshed_at=refreshed_at)
 
     panel_path = processed_dir / PANEL_FILENAME
     if not panel_path.exists():
         return PriceDataStatus(False, "there is no price panel yet", **common)
+    panel_cols = pd.read_parquet(panel_path).columns
     panel_end = pd.Timestamp(pd.read_parquet(panel_path, columns=[]).index.max()).normalize()
     common["panel_end"] = panel_end
 
-    if last_scope is None:
+    if "symbols" not in state:
         return PriceDataStatus(
-            False, "the panel was not built by an FMP refresh in the app — refresh once "
-                   "to rebuild it", **common)
-    if scope == SCOPE_FULL and last_scope != SCOPE_FULL:
+            False, "the panel was not built by an FMP refresh of the strategy's funds — "
+                   "refresh once to rebuild it", **common)
+    missing = sorted({s.upper() for s in symbols} - set(panel_cols))
+    if missing:
         return PriceDataStatus(
-            False, "the panel holds the curated list only, and the full universe is "
-                   "selected", **common)
+            False, f"the panel has no series for {', '.join(missing)}", **common)
     if panel_end >= expected:
         return PriceDataStatus(
             True, f"prices run to {panel_end.date()}, the last completed session", **common)

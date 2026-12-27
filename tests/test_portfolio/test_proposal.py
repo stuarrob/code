@@ -22,7 +22,8 @@ import pandas as pd
 import pytest
 
 from src.portfolio.ib_state import IBSnapshot, Position
-from src.portfolio.policy import SmartBetaPolicy, FactorWeights, FactorLookbacks
+from src.portfolio.policy import SmartBetaPolicy
+from tests.test_portfolio.policy_factory import make_policy
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
     Trade, TradeProposal, propose_trades,
@@ -32,24 +33,8 @@ from src.portfolio.proposal import (
 pytestmark = pytest.mark.unit
 
 
-def _policy(cash_reserve: float = 5_000.0, drift: float = 0.05,
-            num_positions: int = 5) -> SmartBetaPolicy:
-    return SmartBetaPolicy(
-        name="test-policy",
-        version=1,
-        num_positions=num_positions,
-        min_weight=0.02,
-        max_weight=0.30,
-        factor_weights=FactorWeights(momentum=0.35, quality=0.30,
-                                      volatility=0.20, value=0.15),
-        factor_lookbacks=FactorLookbacks(momentum=252, momentum_skip_recent=21,
-                                         quality=252, value=252, volatility=60),
-        rebalance_frequency="bimonthly",
-        drift_threshold=drift,
-        trailing_stop_pct=0.10,
-        cash_reserve=cash_reserve,
-        risk_aversion=1.5,
-    )
+def _policy(cash_reserve: float = 5_000.0, drift: float = 0.05) -> SmartBetaPolicy:
+    return make_policy(cash_reserve=cash_reserve, drift=drift, trail=0.10)
 
 
 def _position(ticker: str, shares: float, price: float) -> Position:

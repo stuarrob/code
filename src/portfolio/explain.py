@@ -37,6 +37,7 @@ except ModuleNotFoundError:
     import logging
     logger = logging.getLogger(__name__)
 
+from src.portfolio.policy import SmartBetaPolicy
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_EXTEND, ACTION_SELL,
     TradeProposal,
@@ -51,16 +52,12 @@ DEFAULT_ANTHROPIC_MODEL = "claude-opus-4-8"  # verified via API probe 2026-07-10
 # ────────────────────────────────────────────────────────────────
 
 def narrate_proposal(proposal: TradeProposal,
-                     policy_name: Optional[str] = None,
-                     metadata: Optional[dict] = None) -> str:
+                     policy_name: Optional[str] = None) -> str:
     """Pithy plain-English summary. One headline, ≤ 6 bullets, no per-trade dump.
 
     Args:
         proposal: the ground-truth blotter.
         policy_name: optional label for the policy that produced it.
-        metadata: optional {ticker → TickerMetadata} from
-            `ticker_metadata.enrich_tickers`. When present, buys are
-            grouped by geography and the dominant factor is quoted.
 
     Returns markdown. Designed to fit on one screen without scrolling.
     """
@@ -96,40 +93,22 @@ def narrate_proposal(proposal: TradeProposal,
         f"Ends with **{proposal.n_positions_after}** positions."
     ]
 
-    # 2. Buying into — grouped by geography if metadata provided
+    # 2. Top buys
     incoming = buys + extends
     if incoming:
         lines.append("")
-        if metadata:
-            by_geo: dict[str, float] = {}
-            for t in incoming:
-                m = metadata.get(t.ticker)
-                geo = m.geography if m and m.geography else "Uncategorised"
-                by_geo[geo] = by_geo.get(geo, 0.0) + t.delta_notional
-            top_geo = sorted(by_geo.items(), key=lambda kv: -kv[1])[:4]
-            geo_str = ", ".join(f"{g} {_k(v)}" for g, v in top_geo)
-            lines.append(f"**Buying into:** {geo_str}.")
-        else:
-            top_buys = sorted(incoming, key=lambda x: -x.delta_notional)[:4]
-            lines.append(
-                f"**Top buys:** " +
-                ", ".join(f"{t.ticker} {_k(t.delta_notional)}" for t in top_buys)
-                + "."
-            )
+        top_buys = sorted(incoming, key=lambda x: -x.delta_notional)[:4]
+        lines.append(
+            "**Top buys:** "
+            + ", ".join(f"{t.ticker} {_k(t.delta_notional)}" for t in top_buys) + "."
+        )
 
-    # 3. Selling out of — top few (geography label only when known)
+    # 3. Selling out of — top few
     if sells:
         lines.append("")
         top_sells = sorted(sells, key=lambda x: -x.delta_notional)[:4]
-        parts: list[str] = []
-        for t in top_sells:
-            m = metadata.get(t.ticker) if metadata else None
-            geo = m.geography if m and m.geography else None
-            if geo:
-                parts.append(f"{t.ticker} ({geo}) {_k(t.delta_notional)}")
-            else:
-                parts.append(f"{t.ticker} {_k(t.delta_notional)}")
-        lines.append(f"**Selling out of:** {', '.join(parts)}.")
+        lines.append("**Selling out of:** "
+                     + ", ".join(f"{t.ticker} {_k(t.delta_notional)}" for t in top_sells) + ".")
 
     # 4. Factor tilt — one line, only significant deltas
     if proposal.factor_exposures:
@@ -192,15 +171,15 @@ def _proposal_to_dict(proposal: TradeProposal) -> dict:
     }
 
 
-_SYSTEM_PROMPT = r"""You are the narrator for a deterministic ETF smart-beta trading applet operated against a live account.
+_SYSTEM_PROMPT = r"""You are the narrator for a deterministic ETF trading applet operated against a live account.
 
 STRICT LENGTH: ≤ 4 short paragraphs, ≤ 200 words total. The operator reads this on-screen at rebalance time. Longer is worse.
 
 MARKDOWN RENDERING RULE (critical): the output is rendered by Streamlit's markdown engine, which treats `$...$` as inline LaTeX math. Every literal dollar sign in your output MUST be escaped as `\$` (backslash-dollar). For example write `\$148k` not `$148k`. Do NOT wrap numbers in `$...$`. Do NOT use markdown math. Only plain text with escaped dollars.
 
 STRUCTURE the initial narration as:
-  1) One sentence — WHAT the portfolio is moving into (geography / asset-class shift).
-  2) One sentence — WHY, via the factor tilt (which factors drove the picks).
+  1) One sentence — WHAT the portfolio is moving into and out of.
+  2) One sentence — WHY: drift beyond the band, holdings outside the strategy being sold, or cash being deployed.
   3) One sentence — cost + turnover in bps.
   4) One sentence — anything the operator should scrutinise (warnings, cash impact, unusual concentration). Skip if nothing.
 
@@ -211,8 +190,20 @@ STRICT SAFETY:
 - Never compute "what if" scenarios. Refer the operator back to Steps 1–4 with new inputs.
 - If a fact isn't in the proposal, say "not shown in the proposal".
 
-Strategy context you may reference (do not restate):
-35% momentum · 30% quality · 20% low-vol · 15% value (yield + expense-ratio blend). Weighted geometric mean of factor ranks. Top-30, exponential rank weights, 2–15% bounds, 10% trailing stops. Rebalance bimonthly with 5% drift threshold. Universe is 599-ticker curated smart-beta list (no leverage, inverse, commodity, currency, vol products)."""
+Strategy context you may reference (do not restate) follows."""
+
+
+def describe_strategy(policy: SmartBetaPolicy) -> str:
+    """One-paragraph description of the strategy, built from the policy alone."""
+    funds = ", ".join(f"{h.weight:.0%} {h.fund.ticker} ({h.fund.name}, {h.fund.isin})"
+                      for h in policy.holdings)
+    stop = ("no trailing stops" if policy.trailing_stop_pct == 0
+            else f"{policy.trailing_stop_pct:.0%} trailing stops")
+    return (f"Fixed target weights: {funds}. Benchmark {policy.benchmark.ticker} "
+            f"({policy.benchmark.name}). Rebalance when a fund drifts more than "
+            f"{policy.drift_threshold:.0%} from target, or to sell holdings outside the "
+            f"strategy. Long-only, no leverage, {stop}, cash reserve "
+            f"USD {policy.cash_reserve:,.0f}. No scoring or optimiser.")
 
 
 def narrate_with_claude(
@@ -222,6 +213,7 @@ def narrate_with_claude(
     model: str = DEFAULT_ANTHROPIC_MODEL,
     max_tokens: int = 2000,
     thinking_effort: Optional[str] = "medium",
+    strategy_context: str = "",
 ) -> str:
     """Send the proposal + deterministic narration to Claude and return text.
 
@@ -241,6 +233,9 @@ def narrate_with_claude(
             - high: for hard questions only; ~5-8x cost.
             None: no thinking (matches previous behaviour). Verified against
             claude-opus-4-8 via API probe 2026-07-10.
+        strategy_context: plain description of the strategy, built from the
+            policy by :func:`describe_strategy`, appended to the system prompt
+            so the narration cannot describe a strategy the account does not run.
 
     Returns:
         Model response text, dollar-escaped for Streamlit rendering.
@@ -286,7 +281,7 @@ def narrate_with_claude(
     kwargs: dict = {
         "model": model,
         "max_tokens": max_tokens,
-        "system": _SYSTEM_PROMPT,
+        "system": f"{_SYSTEM_PROMPT}\n{strategy_context}".rstrip(),
         "messages": [{"role": "user", "content": prompt}],
     }
     if thinking_effort in ("low", "medium", "high"):

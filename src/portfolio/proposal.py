@@ -1,7 +1,7 @@
 """Compare current portfolio to target and produce a trade blotter.
 
 This is the deterministic bridge between:
-  - `pipeline.optimize_portfolio` output (target weights) and
+  - `strategy.target_weights` output (target weights) and
   - `ib_state.IBSnapshot` (current positions + cash + NAV) and
   - operator-supplied `cash_budget` (extra dollars to deploy this cycle)
 

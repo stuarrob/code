@@ -71,43 +71,42 @@ def test_rescaled_history_triggers_full_refetch(tmp_path):
 
 def test_refresh_builds_panel_and_record(tmp_path):
     cache, processed = tmp_path / "cache", tmp_path / "processed"
-    data = {"SPY": _frame(FRIDAY, 60, 400.0), "VTV": _frame(FRIDAY, 60, 150.0)}
-    summary = fp.refresh_prices(["VTV"], fp.SCOPE_CURATED, api_key="k", cache_dir=cache,
+    data = {"ACWD.L": _frame(FRIDAY, 60, 300.0), "IWMO.L": _frame(FRIDAY, 60, 100.0)}
+    summary = fp.refresh_prices(["IWMO.L"], "ACWD.L", api_key="k", cache_dir=cache,
                                 processed_dir=processed, now=AFTER_FRIDAY_PUBLICATION,
                                 fetch=lambda t, k, s: data[t].loc[s:])
     panel = pd.read_parquet(processed / fp.PANEL_FILENAME)
-    assert list(panel.columns) == ["SPY", "VTV"]
+    assert list(panel.columns) == ["ACWD.L", "IWMO.L"]
     assert summary.panel_end == FRIDAY and summary.counts == {fp.ACTION_NEW: 2}
-    assert json.loads((processed / fp.STATE_FILENAME).read_text())["scope"] == fp.SCOPE_CURATED
-    status = fp.price_data_status(fp.SCOPE_CURATED, processed, now=AFTER_FRIDAY_PUBLICATION)
-    assert status.is_current
-    full_status = fp.price_data_status(fp.SCOPE_FULL, processed, now=AFTER_FRIDAY_PUBLICATION)
-    assert not full_status.is_current, "a curated panel must not satisfy a full-universe request"
+    assert json.loads((processed / fp.STATE_FILENAME).read_text())["symbols"] == ["ACWD.L", "IWMO.L"]
+    assert fp.price_data_status(["IWMO.L"], processed, now=AFTER_FRIDAY_PUBLICATION).is_current
+    missing = fp.price_data_status(["IWMO.L", "IWQU.L"], processed, now=AFTER_FRIDAY_PUBLICATION)
+    assert not missing.is_current and "IWQU.L" in missing.reason
 
 
 def test_refresh_refuses_without_calendar_reference(tmp_path):
     with pytest.raises(fp.FmpPriceError, match="market calendar"):
-        fp.refresh_prices(["VTV"], fp.SCOPE_CURATED, api_key="k", cache_dir=tmp_path / "c",
+        fp.refresh_prices(["IWMO.L"], "ACWD.L", api_key="k", cache_dir=tmp_path / "c",
                           processed_dir=tmp_path / "p", now=AFTER_FRIDAY_PUBLICATION,
                           fetch=lambda t, k, s: None)
 
 
 def test_stale_panel_forces_refresh_but_a_holiday_does_not_loop(tmp_path):
-    fp._write_atomic(_frame(FRIDAY, 30).rename(columns={"adj_close": "SPY"})[["SPY"]],
+    fp._write_atomic(_frame(FRIDAY, 30).rename(columns={"adj_close": "ACWD.L"})[["ACWD.L"]],
                      tmp_path / fp.PANEL_FILENAME)
     tuesday_night = datetime(2026, 9, 15, 20, 0, tzinfo=ET)      # expects Tue 09-15
-    record = {"scope": fp.SCOPE_CURATED, "n_tickers": 1,
+    record = {"symbols": ["ACWD.L"], "n_tickers": 1,
               "refreshed_at": datetime(2026, 9, 14, 9, 0, tzinfo=ET).isoformat()}
     (tmp_path / fp.STATE_FILENAME).write_text(json.dumps(record))
-    assert not fp.price_data_status(fp.SCOPE_CURATED, tmp_path, now=tuesday_night).is_current
+    assert not fp.price_data_status(["ACWD.L"], tmp_path, now=tuesday_night).is_current
 
     # A refresh after Tuesday's publication that still ends Friday: FMP has nothing newer.
     record["refreshed_at"] = datetime(2026, 9, 15, 19, 30, tzinfo=ET).isoformat()
     (tmp_path / fp.STATE_FILENAME).write_text(json.dumps(record))
-    assert fp.price_data_status(fp.SCOPE_CURATED, tmp_path, now=tuesday_night).is_current
+    assert fp.price_data_status(["ACWD.L"], tmp_path, now=tuesday_night).is_current
 
 
 def test_panel_not_built_by_a_refresh_is_not_current(tmp_path):
     fp._write_atomic(_frame(FRIDAY, 30)[["adj_close"]], tmp_path / fp.PANEL_FILENAME)
-    status = fp.price_data_status(fp.SCOPE_CURATED, tmp_path, now=AFTER_FRIDAY_PUBLICATION)
+    status = fp.price_data_status(["ACWD.L"], tmp_path, now=AFTER_FRIDAY_PUBLICATION)
     assert not status.is_current and "not built by an FMP refresh" in status.reason
