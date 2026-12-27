@@ -21,4 +21,5 @@ The operator wants a rigorous approach to everything, and the best strategy the 
 
 ## Consequences and next test
 
-A strategy record without its null and its pre-flight is not adoptable.
+A strategy record without its null and its pre-flight is not adoptable. Operator, 2026-12-27: every strategy is tested as it arises; none is ruled out untested, and none is adopted untested. Ideas already tested and rejected
+(0011) stay rejected on that evidence; a new variant of one is a new test.

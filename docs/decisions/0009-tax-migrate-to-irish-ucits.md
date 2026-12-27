@@ -21,4 +21,5 @@ About $181k of US-listed ETFs sat in the account.
 
 ## Consequences and next test
 
-Open items: W-8BEN status in IBKR; any other citizenship or domicile.
+Open items: any other citizenship or domicile. W-8BEN status is closed by 0022: the
+operator declined to check it.

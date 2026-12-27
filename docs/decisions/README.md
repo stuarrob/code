@@ -95,9 +95,16 @@ reviewer owns one question and signs off or blocks.
 | [0019](0019-is-the-factor-edge-real.md) | Open question | strategy | 2026-12-27 | Is the factor edge real | Open |
 | [0020](0020-leveraged-nasdaq-bond-sleeve.md) | Idea | strategy | 2026-12-27 | Leveraged nasdaq bond sleeve | Open |
 | [0021](0021-default-live-port-target-in-red.md) | Standing rule | execution | 2026-12-27 | Default live port target in red | Active |
+| [0022](0022-rebuild-mainstream-in-the-new-year.md) | Decision | strategy | 2026-12-27 | Rebuild mainstream in the new year | Active |
+| [0023](0023-mainstream-means-factor-long-only-etfs.md) | Decision | strategy | 2026-12-27 | Mainstream means factor long-only ETFs | Active |
+| [0024](0024-long-short-factor-extension.md) | Idea | strategy | 2026-12-27 | Long-short factor extension | Open |
+| [0025](0025-alpha-strategies-as-sleeves.md) | Idea | strategy | 2026-12-27 | Alpha strategies as sleeves | Open |
+| [0026](0026-factor-rotation.md) | Idea | strategy | 2026-12-27 | Factor rotation | Open |
+| [0027](0027-backtest-harness-in-the-repo.md) | Decision | architecture | 2026-12-27 | Backtest harness in the repo | Active |
 
 ## Review log
 
 | Date | Checkpoint | Verdict | Blocking findings and how they were closed |
 |---|---|---|---|
 | 2026-12-27 | Stage 3: order path rebuild (records 0016, 0021) | First review BLOCKED (engineer, partner); second review BLOCKED on one item; passed after its fix | First review: (1) resting orders invisible, so a rebuilt proposal could sell twice: halt on any working non-stop order; (2) retry repeatable: one retry per send; (3) retry skipped account checks: fresh snapshot, holdings, cash and reserve checks; (4) stale dry-run preview: tied to the proposal by fingerprint; (5) UI rerun could abort a send: callback cannot stop it; (6) non-USD positions: halt; (7) guard tests missing: added, including app-level; (10, 11) evidence and claims corrected in 0013, 0016, 0017 and CLAUDE.md. Second review: (A) a working order crashed tabs 5-7: caption no longer calls the guard, AppTest added; (B) a refused retry used up the retry: only a retry that placed an order counts; (C) an old send could be retried after a newer one: refused. Not changed, fail safe: wire cash ignored at send; unheld funds priced off the last FMP close. 165 non-slow tests pass; claims audit clean. |
+| 2026-12-27 | Records 0022-0027; harness in the repo (CLAUDE.md test 3) | BLOCKED (investor); engineer, PM and partner signed off; passed after fixes | (1) 0023 said only the 50/50 mix beat ACWD: false, IWMO, IWQU, IWDA, B1 and M2 also did; corrected, with P(active <= 0) 22% and post-2020 +0.32pp added. (2) 0025 claimed short-horizon picks failed their nulls: they were dropped unscored; corrected, and the unreproducible Sep 2026 factor work labelled context, not evidence. Non-blocking, also fixed: 0009's W-8BEN open item closed by 0022; 0026 no longer cites a rule not in the repo; 0018 says how the new rule bears on 0011's rejections. All table figures in 0023, C1 figures in 0026 and AQR t-stats in 0024 checked against the run files. |

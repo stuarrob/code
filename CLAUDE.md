@@ -74,7 +74,8 @@ Every tracked file must pass one of four tests, and you must be able to say whic
 
 1. the live app reaches it (`app.py` imports it, directly or transitively);
 2. it tests something the live app reaches;
-3. it is a tool that builds the system's data or checks the repo;
+3. it is a tool that builds the system's data or checks the repo — including the
+   backtest harness that produces the evidence for strategy records (record 0027);
 4. it is a document or a rule the operator reads.
 
 A file passing none of these stays outside the repo — the session scratchpad if it is
@@ -96,7 +97,9 @@ Exploratory scripts are scratchpad work by default. A script that answered a
 question has done its job — the answer belongs in the document, the script does
 not belong in the repo. If the question reopens, re-run it on current data
 rather than resurrecting stale machinery. `scripts/audit_claims.py` checks
-reachability, so this is enforced rather than remembered.
+reachability, so this is enforced rather than remembered. The exception is the backtest
+harness (record 0027): it is reusable machinery every strategy test runs through, so it
+lives in the repo, tested; a one-off analysis script still does not.
 
 ## Pre-flight — the six gates
 
