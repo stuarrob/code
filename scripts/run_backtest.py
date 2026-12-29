@@ -51,7 +51,12 @@ from src.backtesting.engine import (  # noqa: E402
 from src.backtesting.metrics import block_bootstrap, performance, rolling_win_share  # noqa: E402
 from src.backtesting.spec import BacktestSpec, load_spec  # noqa: E402
 from src.backtesting.strategies import fixed_weights  # noqa: E402
-from src.data_collection.fmp_prices import DATA_ROOT, PANEL_FILENAME, refresh_prices  # noqa: E402
+from src.data_collection.fmp_prices import (  # noqa: E402
+    DATA_ROOT,
+    PANEL_FILENAME,
+    expected_last_session,
+    refresh_prices,
+)
 from src.portfolio.pipeline import _assert_total_return_basis  # noqa: E402
 
 RUNS_ROOT = DATA_ROOT / "research" / "runs"
@@ -72,8 +77,14 @@ def project_cost_bps() -> float:
     return model.spread_bps + model.slippage_bps
 
 
-def build_panel(spec: BacktestSpec, run_dir: Path, panel_path: Path | None) -> pd.DataFrame:
-    """Fund-name columns, total-return closes; raises if any spec fund is missing."""
+def build_panel(spec: BacktestSpec, run_dir: Path, panel_path: Path | None,
+                now: datetime | None = None) -> pd.DataFrame:
+    """Fund-name columns, total-return closes; raises if any spec fund is missing.
+
+    Rows after the last completed session (``expected_last_session(now)``) are
+    dropped: FMP serves the current session's price while the market is open,
+    and that is not a close. Dropped rows are printed with the run output.
+    """
     if panel_path is None:
         fmp_dir = run_dir / "fmp"
         fmp_dir.mkdir()
@@ -92,6 +103,12 @@ def build_panel(spec: BacktestSpec, run_dir: Path, panel_path: Path | None) -> p
             raise BacktestDataError(f"{f.name} ({f.fmp}) is not in {panel_path}")
         cols[f.name] = raw[src]
     panel = pd.DataFrame(cols).sort_index()
+    cutoff = expected_last_session(now)
+    late = panel.index[panel.index > cutoff]
+    if len(late):
+        print(f"Dropped {len(late)} row(s) after the last completed session {cutoff.date()}: "
+              f"{', '.join(str(d.date()) for d in late)}")
+        panel = panel.loc[:cutoff]
     _assert_total_return_basis(panel, source=str(panel_path))
     return panel
 

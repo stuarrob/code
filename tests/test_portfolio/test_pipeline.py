@@ -69,8 +69,11 @@ def test_a_move_in_a_fund_outside_the_policy_is_ignored(tmp_path):
 
 
 def test_stale_panel_halts(tmp_path):
-    old_end = pd.Timestamp.today().normalize() - pd.Timedelta(days=16)
-    with pytest.raises(StalePriceDataError, match="16d"):
+    # The panel runs on business days, so roll back to one: otherwise a weekend
+    # end date makes the last print, and the lag, depend on the day the test runs.
+    old_end = pd.offsets.BDay().rollback(pd.Timestamp.today().normalize() - pd.Timedelta(days=16))
+    lag = (pd.Timestamp.today().normalize() - old_end).days
+    with pytest.raises(StalePriceDataError, match=f"{lag}d"):
         collect_prices(POLICY, _save(tmp_path, _panel(end=old_end)))
 
 

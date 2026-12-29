@@ -116,6 +116,22 @@ def test_clean_panel_writes_report_and_manifest(tmp_path, monkeypatch):
 
 
 @pytest.mark.integration
+def test_a_session_still_trading_is_cut_from_the_panel(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    spec_file, panel_file = _panel(tmp_path, stub=False)
+    # 2018-12-31 is the panel's last row; at 07:44 New York time it has not closed.
+    during = datetime(2018, 12, 31, 7, 44, tzinfo=ZoneInfo("America/New_York"))
+    panel = run_backtest.build_panel(run_backtest.load_spec(spec_file), tmp_path,
+                                     panel_file, now=during)
+    assert panel.index[-1] == pd.Timestamp("2018-12-28")
+    after = datetime(2018, 12, 31, 19, 0, tzinfo=ZoneInfo("America/New_York"))
+    panel = run_backtest.build_panel(run_backtest.load_spec(spec_file), tmp_path,
+                                     panel_file, now=after)
+    assert panel.index[-1] == pd.Timestamp("2018-12-31")
+
+
+@pytest.mark.integration
 def test_impossible_move_halts_on_the_live_basis_guard(tmp_path, monkeypatch):
     def jump(panel):
         panel.iloc[300:, 1] *= 1.6
