@@ -9,10 +9,10 @@ import pytest
 
 import dataclasses
 
-from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
-from src.portfolio.policy import Fund, load_policy
+from src.portfolio.ib_state import IBSnapshot, Position
+from src.portfolio.policy import load_policy
 from src.portfolio.proposal import propose_trades
-from src.portfolio.strategy import check_drift, strategy_snapshot, target_weights
+from src.portfolio.strategy import check_drift, checked_snapshot, target_weights
 from tests.test_portfolio.policy_factory import make_policy
 
 pytestmark = pytest.mark.unit
@@ -67,48 +67,13 @@ def test_short_positions_are_not_read_as_holdings():
     assert check.off_target == () and not check.needs_rebalance
 
 
-SLEEVE = Fund(ticker="IBTA", name="Treasury 1-3y", isin="IE00BYXPSP02", fmp_symbol="IBTA.L")
-POLICY_WITH_SLEEVE = dataclasses.replace(
-    make_policy(tickers=("IWMO", "IWQU"), drift=0.05, trail=0.0, cash_reserve=30_000),
-    cash_sleeve=SLEEVE)
-
-
-def test_cash_sleeve_is_not_off_target():
-    check = check_drift(_snap(IWMO=50_000, IWQU=50_000, IBTA=110_000), POLICY_WITH_SLEEVE)
-    assert check.off_target == () and not check.needs_rebalance
-
-
-def test_strategy_snapshot_removes_the_sleeve_its_orders_and_its_value():
-    stop = OpenOrder(ticker="IBTA", action="SELL", order_type="TRAIL", total_qty=100, filled_qty=0,
-                     remaining_qty=100, limit_price=None, stop_price=None,
-                     trailing_percent=10.0, tif="GTC", status="Submitted",
-                     order_id=1, perm_id=1, client_id=40)
-    snap = _snap(nav=300_000, cash=140_000, orders=(stop,), IWMO=50_000, IBTA=110_000)
-    seen = strategy_snapshot(snap, POLICY_WITH_SLEEVE)
-    assert [p.ticker for p in seen.positions] == ["IWMO"]
-    assert seen.open_orders == () and seen.nav == 190_000 and seen.cash == 140_000
-
-
-def test_proposal_never_trades_the_sleeve_and_keeps_the_withdrawal_in_cash():
-    """With a sleeve set: migrate US ETFs, keep IBTA, leave reserve + USD 20k withdrawal."""
-    snap = _snap(nav=426_953, cash=136_159, SCHD=18_197, VTV=15_633, IBTA=109_960)
-    prices = pd.DataFrame({"IWMO": [101.22], "IWQU": [87.10]})
-    keep = dataclasses.replace(POLICY_WITH_SLEEVE, cash_reserve=30_000 + 20_000)
-    proposal = propose_trades(strategy_snapshot(snap, POLICY_WITH_SLEEVE), target_weights(keep),
-                              cash_budget=0.0, policy=keep, prices=prices, deploy_surplus=True)
-    traded = {t.ticker for t in proposal.trades}
-    assert "IBTA" not in traded
-    assert {"SCHD", "VTV"} <= traded and {"IWMO", "IWQU"} <= traded
-    assert proposal.cash_after >= 50_000 - 50   # reserve + withdrawal, to cost rounding
-
-
 def test_shipped_policy_sells_ibta_into_the_three_funds():
     """The live case (record 0031): IBTA and US ETFs sold, reserve + withdrawal kept."""
     policy = load_policy()
     keep = dataclasses.replace(policy, cash_reserve=policy.cash_reserve + 20_000)
     snap = _snap(nav=426_953, cash=283_163, SCHD=18_197, VTV=15_633, IBTA=109_960)
     prices = pd.DataFrame({"IWMO": [101.22], "IWQU": [87.10], "IWVL": [60.0]})
-    proposal = propose_trades(strategy_snapshot(snap, policy), target_weights(keep),
+    proposal = propose_trades(checked_snapshot(snap), target_weights(keep),
                               cash_budget=0.0, policy=keep, prices=prices, deploy_surplus=True)
     sells = {t.ticker for t in proposal.trades if t.action == "SELL"}
     buys = {t.ticker: t.delta_notional for t in proposal.trades if t.action == "BUY"}

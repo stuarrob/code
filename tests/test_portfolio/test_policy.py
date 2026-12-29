@@ -56,7 +56,7 @@ def _write(tmp_path: Path, text: str) -> Path:
 
 
 def test_shipped_policy_is_the_operator_strategy():
-    """Pins record 0031: equal thirds, ACWD benchmark, no cash sleeve, $30k reserve, no stop."""
+    """Pins record 0031: equal thirds, ACWD benchmark, $30k reserve, no stop."""
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert [(h.fund.ticker, h.fund.isin, h.fund.fmp_symbol, h.weight) for h in policy.holdings] == [
         ("IWMO", "IE00BP3QZ825", "IWMO.L", 0.333333),
@@ -66,14 +66,7 @@ def test_shipped_policy_is_the_operator_strategy():
     assert [f.ticker for f in policy.funds] == ["IWMO", "IWQU", "IWVL", "ACWD"]
     assert policy.drift_threshold == 0.05
     assert policy.trailing_stop_pct == 0.0
-    assert policy.cash_sleeve is None
     assert policy.cash_reserve == 30_000
-
-
-def test_cash_sleeve_cannot_also_be_a_holding(tmp_path):
-    sleeve = '\n[cash_sleeve]\nticker = "IWMO"\nname = "x"\nisin = "IE00BYXPSP02"\nfmp_symbol = "X.L"\n'
-    with pytest.raises(ValueError, match="also a holding"):
-        load_policy(_write(tmp_path, VALID_TOML + sleeve))
 
 
 def test_funds_lists_holdings_then_benchmark(tmp_path):

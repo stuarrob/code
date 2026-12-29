@@ -19,7 +19,7 @@ from src.portfolio.execution import execute_proposal, proposal_fingerprint
 from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
 from src.portfolio.policy import load_policy
 from src.portfolio.proposal import propose_trades
-from src.portfolio.strategy import strategy_snapshot, target_weights
+from src.portfolio.strategy import checked_snapshot, target_weights
 
 pytestmark = pytest.mark.integration
 
@@ -41,7 +41,7 @@ def _state(tmp_path):
     weights = target_weights(policy)
     prices = pd.DataFrame({"IWMO": [70.0], "IWQU": [80.0], "IWVL": [60.0]},
                           index=[pd.Timestamp("2026-12-24")])
-    proposal = propose_trades(strategy_snapshot(snap, policy), weights, 0.0, policy,
+    proposal = propose_trades(checked_snapshot(snap), weights, 0.0, policy,
                               prices=prices)
     dry = execute_proposal(proposal, policy, snap, dry_run=True, audit_dir=tmp_path)
     return snap, weights, proposal, dry

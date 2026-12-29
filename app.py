@@ -38,7 +38,7 @@ from src.portfolio.pipeline import (
     collect_prices,
 )
 from src.portfolio.policy import DEFAULT_POLICY_PATH, load_policy
-from src.portfolio.strategy import check_drift, strategy_snapshot, target_weights
+from src.portfolio.strategy import check_drift, checked_snapshot, target_weights
 from src.portfolio.proposal import (
     ACTION_BUY, ACTION_COVER, ACTION_EXTEND, ACTION_SELL,
     propose_trades,
@@ -216,8 +216,6 @@ with st.sidebar:
         f"Trailing stop: "
         f"{'none' if policy.trailing_stop_pct == 0 else f'{policy.trailing_stop_pct:.0%}'}  \n"
         f"Cash reserve: `${policy.cash_reserve:,.0f}`"
-        + (f"  \nCash sleeve: `{policy.cash_sleeve.ticker}` (never traded)"
-           if policy.cash_sleeve is not None else "")
     )
 
     st.divider()
@@ -703,7 +701,7 @@ with tab_propose:
                     try:
                         load = st.session_state.get("price_load")
                         proposal = propose_trades(
-                            snapshot=strategy_snapshot(snap, policy),
+                            snapshot=checked_snapshot(snap),
                             target_weights=weights,
                             cash_budget=cash_budget,
                             policy=effective_policy,
@@ -732,9 +730,7 @@ with tab_propose:
                 f"against {len(weights)} target positions. "
                 f"Wire deposit: **\\${cash_budget:,.0f}**. "
                 f"Planned withdrawal: **\\${withdrawal:,.0f}** (kept in cash). "
-                + (f"Cash sleeve {policy.cash_sleeve.ticker} is left untouched and "
-                   f"outside the strategy book. " if policy.cash_sleeve is not None else "")
-                + f"Cash kept after the rebalance: "
+                f"Cash kept after the rebalance: "
                 f"**\\${effective_policy.cash_reserve:,.0f}** "
                 f"(reserve \\${base_reserve:,.0f} + withdrawal \\${withdrawal:,.0f}; "
                 f"policy default reserve \\${policy.cash_reserve:,.0f})."
@@ -856,18 +852,9 @@ with tab_propose:
         # Cash + investable summary
         # ────────────────────────────────────────────────────────
         st.divider()
-        # Display only: the sleeve's value straight from the positions, so a
-        # guard in strategy_snapshot (working order, non-USD position) cannot
-        # stop tabs 5-7 rendering — the order monitor is needed most then.
-        _sleeve_value = sum(
-            float(p.market_value) for p in snap.positions
-            if policy.cash_sleeve is not None and p.ticker == policy.cash_sleeve.ticker
-        )
         st.caption(
             f"NAV before: **${snap.nav:,.0f}** · "
-            + (f"Cash sleeve (untouched): **${_sleeve_value:,.0f}** · "
-               if policy.cash_sleeve is not None else "")
-            + f"Cash budget: **${cash_budget:,.0f}** · "
+            f"Cash budget: **${cash_budget:,.0f}** · "
             f"Cash kept: **${effective_policy.cash_reserve:,.0f}** · "
             f"Investable NAV (target basket total): **${proposal.investable_nav:,.0f}**"
         )

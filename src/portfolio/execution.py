@@ -74,7 +74,7 @@ from src.portfolio.proposal import (
     ACTION_BUY, ACTION_COVER, ACTION_EXTEND, ACTION_SELL, LIMIT_OFFSET_BPS,
     LongOnlyViolation, Trade, TradeProposal, validate_long_only,
 )
-from src.portfolio.strategy import strategy_snapshot
+from src.portfolio.strategy import checked_snapshot
 
 
 DEFAULT_AUDIT_DIR = (
@@ -300,8 +300,8 @@ def already_sent_today(fingerprint: str, audit_dir: Path, today: str) -> Optiona
 def verify_send_basis(proposal: TradeProposal, basis: IBSnapshot) -> None:
     """Raise if the account differs from the state the proposal was built on.
 
-    ``basis`` is the send-time snapshot after `strategy_snapshot` (cash sleeve
-    removed), the same view `propose_trades` saw. Checked: long shares per
+    ``basis`` is the send-time snapshot after `checked_snapshot`, the same view
+    `propose_trades` saw. Checked: long shares per
     ticker against the stop plan (which lists every ticker held, stopped or
     traded), shorts against the covers, and the open trailing stops per
     ticker against the plan's, by permanent id.
@@ -350,7 +350,7 @@ def resolve_contracts(
 ) -> dict[str, ResolvedContract]:
     """Pin every ticker to one IB contract, verified against IB if connected.
 
-    Policy funds (holdings, benchmark, sleeve) are looked up as
+    Policy funds (holdings, benchmark) are looked up as
     ``Stock(ticker, LSEETF, USD)``; IB must return exactly one contract, a
     stock, in USD, whose ISIN matches the policy and — if the fund is held —
     whose contract id matches the position. Any other ticker must be a held
@@ -551,7 +551,7 @@ def execute_proposal(
             "refusing to execute — the proposal could leave the account short: "
             + "; ".join(violations)
         )
-    verify_send_basis(proposal, strategy_snapshot(snapshot, policy))
+    verify_send_basis(proposal, checked_snapshot(snapshot))
 
     started = datetime.utcnow()
     fingerprint = proposal_fingerprint(proposal)

@@ -14,15 +14,11 @@ A rebalance is due when any of these holds:
 
 The strategy book is the market value of the target funds alone, so idle cash
 and positions outside the strategy do not count as drift.
-
-A cash sleeve named in the policy is neither drift nor off-target, and
-:func:`strategy_snapshot` removes it (and any order on it) before a proposal is
-built, so a rebalance never sells it and never sizes the strategy against it.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -79,8 +75,7 @@ def check_drift(snapshot: IBSnapshot, policy: SmartBetaPolicy) -> DriftCheck:
     current = held / book if book > 0 else held * 0.0
     drift = current - target
     max_abs = float(drift.abs().max())
-    sleeve = policy.cash_sleeve.ticker if policy.cash_sleeve is not None else None
-    off_target = tuple(sorted(t for t in longs if t not in target.index and t != sleeve))
+    off_target = tuple(sorted(t for t in longs if t not in target.index))
 
     reasons: list[str] = []
     if off_target:
@@ -97,38 +92,15 @@ def check_drift(snapshot: IBSnapshot, policy: SmartBetaPolicy) -> DriftCheck:
                       reasons=tuple(reasons))
 
 
-def strategy_snapshot(snapshot: IBSnapshot, policy: SmartBetaPolicy) -> IBSnapshot:
-    """The account as the proposal should see it: without the cash sleeve.
+def checked_snapshot(snapshot: IBSnapshot) -> IBSnapshot:
+    """The snapshot, unchanged, once the account is confirmed fit to trade.
 
-    Removes the sleeve's positions and open orders, and takes its market value
-    off NAV and gross position value. ``propose_trades`` then sizes the
-    strategy on NAV minus the sleeve and never proposes a trade in it; the
-    execution path works from the proposal alone, so it never sees the sleeve
-    either.
-
-    Args:
-        snapshot: read-only IB account snapshot.
-        policy: the strategy policy.
-
-    Returns:
-        The same snapshot if the policy has no sleeve, else a filtered copy.
+    Every proposal, and every send's re-check of the account, starts here.
 
     Raises:
         UnsupportedPositionError: a position is not a USD stock or ETF.
         WorkingOrderError: an order other than a trailing stop is working.
-        Both are checked here because every proposal, and every send's
-        re-check of the account, starts here.
     """
     assert_tradable_positions(snapshot)
     assert_no_working_orders(snapshot)
-    if policy.cash_sleeve is None:
-        return snapshot
-    sleeve = policy.cash_sleeve.ticker
-    kept = tuple(p for p in snapshot.positions if p.ticker != sleeve)
-    value = sum(float(p.market_value) for p in snapshot.positions if p.ticker == sleeve)
-    return replace(
-        snapshot, positions=kept,
-        open_orders=tuple(o for o in snapshot.open_orders if o.ticker != sleeve),
-        nav=float(snapshot.nav) - value,
-        gross_position_value=float(snapshot.gross_position_value) - value,
-    )
+    return snapshot
