@@ -1,8 +1,9 @@
-"""Step 6 of the applet, driven headless (Streamlit AppTest). No gateway, no orders.
+"""Steps 4 and 6 of the applet, driven headless (Streamlit AppTest). No gateway, no orders.
 
-Pins the app-side send guards the order path cannot see:
+Pins the app-side guards that act before the order path does:
   - a dry-run preview from an earlier proposal is discarded, and Apply goes with it;
   - once a proposal is sent, Apply stays disabled for it;
+  - no proposal is built while an order is working or a position is not tradable;
   - the target banner shows the port and account of the Step 1 snapshot.
 """
 
@@ -108,3 +109,22 @@ def test_a_working_order_does_not_stop_the_monitor_tabs_rendering(tmp_path):
     at, _, _ = _run(tmp_path, ib_snapshot=replace(snap, open_orders=(resting,)))
     headers = [h.value for h in at.header]
     assert any("Step 6" in h for h in headers) and any("Step 7" in h for h in headers)
+
+
+@pytest.mark.parametrize("case, match", [("order", "LMT SELL 300 VTI"), ("position", "AAPL")])
+def test_no_proposal_is_built_on_an_account_unfit_to_trade(tmp_path, case, match):
+    """Step 4 halts on a working order or an option position, before the send does."""
+    snap, *_ = _state(tmp_path)
+    if case == "order":
+        snap = replace(snap, open_orders=(OpenOrder(
+            ticker="VTI", action="SELL", order_type="LMT", total_qty=300, filled_qty=0,
+            remaining_qty=300, limit_price=298.5, stop_price=None, trailing_percent=None,
+            tif="DAY", status="Submitted", order_id=9, perm_id=9, client_id=40),))
+    else:
+        option = replace(snap.positions[0], ticker="AAPL", conid=12, sec_type="OPT")
+        snap = replace(snap, positions=snap.positions + (option,))
+    at, _, _ = _run(tmp_path, ib_snapshot=snap, proposed_trades=None, dry_receipt=None)
+    (button,) = [b for b in at.button if b.label == "Generate proposal"]
+    button.click().run()
+    assert any("Proposal generation failed" in e.value and match in e.value for e in at.error)
+    assert at.session_state["proposed_trades"] is None

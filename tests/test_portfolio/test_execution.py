@@ -466,6 +466,15 @@ class TestRetry:
         with pytest.raises(WorkingOrderError):
             _retry(_fp(_receipt(_dead_row(0))), StubIB(), tmp_path, snap=snap)
 
+    @pytest.mark.parametrize("position, match", [
+        (_pos("AAPL", 1, sec_type="OPT"), "AAPL"), (_pos("VUSA", 10, currency="GBP"), "GBP")])
+    def test_an_untradable_position_blocks_the_retry(self, tmp_path, position, match):
+        ib = StubIB()
+        with pytest.raises(UnsupportedPositionError, match=match):
+            _retry(_fp(_receipt(_dead_row(0))), ib, tmp_path,
+                   snap=_snap([_pos("XLK", 100), position]))
+        assert ib.place_calls == []
+
     def test_refresh_records_zero_fills_as_known(self, monkeypatch):
         import src.portfolio.execution as ex
         monkeypatch.setattr(ex, "poll_order_statuses", lambda rec, ib: [

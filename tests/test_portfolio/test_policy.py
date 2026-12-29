@@ -98,6 +98,13 @@ def test_missing_required_field_raises(tmp_path):
         load_policy(_write(tmp_path, VALID_TOML.replace('fmp_symbol = "ACWD.L"\n', "")))
 
 
+def test_a_section_the_app_does_not_read_halts_the_load(tmp_path):
+    """An old [cash_sleeve] would otherwise be ignored and its fund sold."""
+    sleeve = '\n[cash_sleeve]\nticker = "IBTA"\n'
+    with pytest.raises(ValueError, match="unknown section.*cash_sleeve"):
+        load_policy(_write(tmp_path, VALID_TOML + sleeve))
+
+
 def test_policy_is_frozen(tmp_path):
     policy = load_policy(_write(tmp_path, VALID_TOML))
     with pytest.raises(FrozenInstanceError):

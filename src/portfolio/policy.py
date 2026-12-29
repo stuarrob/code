@@ -21,6 +21,8 @@ DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "configs" / "etf_sma
 
 # Target weights must sum to 1.0 within this tolerance.
 _WEIGHT_SUM_TOLERANCE = 1e-6
+# The only sections a policy file may have; anything else halts the load.
+_SECTIONS = frozenset({"meta", "holdings", "benchmark", "rebalance", "risk"})
 # ISO 6166: two-letter country code, nine alphanumerics, one check digit.
 _ISIN_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 
@@ -137,7 +139,8 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
 
     Raises:
         FileNotFoundError: If the policy file does not exist.
-        ValueError: If any policy field fails validation.
+        ValueError: If any policy field fails validation, or the file has a
+            section the app does not read.
         KeyError: If a required field is missing from the TOML.
     """
     policy_path = Path(path) if path is not None else DEFAULT_POLICY_PATH
@@ -146,6 +149,10 @@ def load_policy(path: Path | str | None = None) -> SmartBetaPolicy:
 
     with open(policy_path, "rb") as f:
         raw = tomllib.load(f)
+    unknown = sorted(set(raw) - _SECTIONS)
+    if unknown:
+        raise ValueError(f"{policy_path.name}: unknown section(s) {', '.join(unknown)}; the app "
+                         f"does not read them, so nothing is loaded. Remove them from the file.")
 
     return SmartBetaPolicy(
         name=raw["meta"]["name"],
