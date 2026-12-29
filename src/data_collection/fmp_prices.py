@@ -257,6 +257,20 @@ def _write_atomic(frame: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _completed(frame: Optional[pd.DataFrame], expected_session: pd.Timestamp,
+               ) -> Optional[pd.DataFrame]:
+    """Drop bars after ``expected_session``.
+
+    While a market is open FMP serves the current session's price as that day's
+    bar. It is not a close, and once cached it would read as one: the cache
+    would look current, no request would replace it, and proposals would be
+    priced off it. Found 2026-12-29.
+    """
+    if frame is None:
+        return None
+    return frame.loc[frame.index <= expected_session]
+
+
 def refresh_ticker(
     ticker: str,
     api_key: str,
@@ -269,7 +283,9 @@ def refresh_ticker(
     A cache that already reaches the session makes no request. Otherwise an
     overlap window is fetched: unchanged overlap closes mean new bars are
     appended; a moved close (a dividend rescale) or no overlap at all means the
-    full history is fetched again and replaces the cache.
+    full history is fetched again and replaces the cache. Bars after
+    ``expected_session`` are never written, and a cache that already holds one
+    (written before this rule) is refetched.
 
     Args:
         ticker: fund symbol.
@@ -285,18 +301,26 @@ def refresh_ticker(
     cached = _read_cache(path)
 
     if cached is None:
-        full = fetch(ticker, api_key, HISTORY_START)
+        full = _completed(fetch(ticker, api_key, HISTORY_START), expected_session)
         if full is None or full.empty:
             return TickerRefresh(ticker, ACTION_FAILED)
         _write_atomic(full, path)
         return TickerRefresh(ticker, ACTION_NEW, len(full))
 
     last_bar = pd.Timestamp(cached.index.max())
-    if last_bar >= expected_session:
+    if last_bar > expected_session:   # an unfinished session's price was cached
+        logger.warning("%s: cache holds %s, after the last completed session %s; refetching",
+                       ticker, last_bar.date(), expected_session.date())
+        full = _completed(fetch(ticker, api_key, HISTORY_START), expected_session)
+        if full is None or full.empty:
+            return TickerRefresh(ticker, ACTION_FAILED, len(cached))
+        _write_atomic(full, path)
+        return TickerRefresh(ticker, ACTION_REFETCHED, len(full))
+    if last_bar == expected_session:
         return TickerRefresh(ticker, ACTION_CURRENT, len(cached))
 
     start = (last_bar - pd.Timedelta(days=OVERLAP_DAYS)).strftime("%Y-%m-%d")
-    recent = fetch(ticker, api_key, start)
+    recent = _completed(fetch(ticker, api_key, start), expected_session)
     if recent is None:
         return TickerRefresh(ticker, ACTION_FAILED, len(cached))
     if recent.empty:
@@ -309,7 +333,7 @@ def refresh_ticker(
                   - cached.loc[overlap, "adj_close"]).abs().max()) > RESCALE_TOLERANCE
     )
     if moved:
-        full = fetch(ticker, api_key, HISTORY_START)
+        full = _completed(fetch(ticker, api_key, HISTORY_START), expected_session)
         if full is None or full.empty:
             return TickerRefresh(ticker, ACTION_FAILED, len(cached))
         _write_atomic(full, path)

@@ -69,6 +69,48 @@ def test_rescaled_history_triggers_full_refetch(tmp_path):
     assert pd.read_parquet(tmp_path / "SCHD.parquet")["adj_close"].equals(new_basis["adj_close"])
 
 
+MONDAY = pd.Timestamp("2026-09-14")
+MONDAY_INTRADAY = datetime(2026, 9, 14, 7, 44, tzinfo=ET)    # London open, Monday not closed
+
+
+def test_an_unfinished_session_is_never_cached(tmp_path):
+    """FMP serves Monday's intraday price as Monday's bar; only Friday is a close."""
+    served = _frame(MONDAY, 41)                                # ends with the intraday bar
+    fetch = lambda t, k, s: served.loc[s:]
+    new = fp.refresh_ticker("IWMO.L", "k", tmp_path, FRIDAY, fetch=fetch)
+    assert new.action == fp.ACTION_NEW
+    assert pd.read_parquet(tmp_path / "IWMO.L.parquet").index.max() == FRIDAY
+
+    fp._write_atomic(served.iloc[:-5], tmp_path / "IWQU.L.parquet")   # cache to the Monday before
+    appended = fp.refresh_ticker("IWQU.L", "k", tmp_path, FRIDAY, fetch=fetch)
+    assert appended.action == fp.ACTION_APPENDED
+    assert pd.read_parquet(tmp_path / "IWQU.L.parquet").index.max() == FRIDAY
+
+
+def test_a_cached_unfinished_session_is_refetched(tmp_path):
+    fp._write_atomic(_frame(MONDAY, 41), tmp_path / "ACWD.L.parquet")  # written before the rule
+    starts = []
+
+    def fetch(ticker, key, start):
+        starts.append(start)
+        return _frame(MONDAY, 41).loc[start:]
+
+    result = fp.refresh_ticker("ACWD.L", "k", tmp_path, FRIDAY, fetch=fetch)
+    assert result.action == fp.ACTION_REFETCHED and starts == [fp.HISTORY_START]
+    assert pd.read_parquet(tmp_path / "ACWD.L.parquet").index.max() == FRIDAY
+
+
+def test_refresh_during_the_session_builds_a_panel_of_closes_only(tmp_path):
+    cache, processed = tmp_path / "cache", tmp_path / "processed"
+    data = {"ACWD.L": _frame(MONDAY, 60, 300.0), "IWMO.L": _frame(MONDAY, 60, 100.0)}
+    summary = fp.refresh_prices(["IWMO.L"], "ACWD.L", api_key="k", cache_dir=cache,
+                                processed_dir=processed, now=MONDAY_INTRADAY,
+                                fetch=lambda t, k, s: data[t].loc[s:])
+    assert summary.panel_end == FRIDAY
+    status = fp.price_data_status(["IWMO.L"], processed, now=MONDAY_INTRADAY)
+    assert status.is_current and str(FRIDAY.date()) in status.reason
+
+
 def test_refresh_builds_panel_and_record(tmp_path):
     cache, processed = tmp_path / "cache", tmp_path / "processed"
     data = {"ACWD.L": _frame(FRIDAY, 60, 300.0), "IWMO.L": _frame(FRIDAY, 60, 100.0)}
