@@ -56,15 +56,18 @@ def _write(tmp_path: Path, text: str) -> Path:
 
 
 def test_shipped_policy_is_the_operator_strategy():
-    """Pins the 2026-12-27 decision: 50 IWMO / 50 IWQU, ACWD benchmark, IBTA sleeve, no stop."""
+    """Pins record 0031: equal thirds, ACWD benchmark, no cash sleeve, $30k reserve, no stop."""
     policy = load_policy(DEFAULT_POLICY_PATH)
     assert [(h.fund.ticker, h.fund.isin, h.fund.fmp_symbol, h.weight) for h in policy.holdings] == [
-        ("IWMO", "IE00BP3QZ825", "IWMO.L", 0.5), ("IWQU", "IE00BP3QZ601", "IWQU.L", 0.5)]
+        ("IWMO", "IE00BP3QZ825", "IWMO.L", 0.333333),
+        ("IWQU", "IE00BP3QZ601", "IWQU.L", 0.333333),
+        ("IWVL", "IE00BP3QZB59", "IWVL.L", 0.333334)]
     assert (policy.benchmark.ticker, policy.benchmark.isin) == ("ACWD", "IE00B44Z5B48")
-    assert [f.ticker for f in policy.funds] == ["IWMO", "IWQU", "ACWD", "IBTA"]
+    assert [f.ticker for f in policy.funds] == ["IWMO", "IWQU", "IWVL", "ACWD"]
     assert policy.drift_threshold == 0.05
     assert policy.trailing_stop_pct == 0.0
-    assert (policy.cash_sleeve.ticker, policy.cash_sleeve.isin) == ("IBTA", "IE00BYXPSP02")
+    assert policy.cash_sleeve is None
+    assert policy.cash_reserve == 30_000
 
 
 def test_cash_sleeve_cannot_also_be_a_holding(tmp_path):

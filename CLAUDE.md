@@ -6,13 +6,12 @@
 > and to place trades itself. Mandate: a simple long-only ETF strategy benchmarked against
 > ACWI, held in Irish-domiciled UCITS ETFs; no leverage until the operator says so.
 > Trailing stops stay off unless they pass a re-test on the chosen strategy. **Strategy
-> (operator decision 2026-12-27, restored the same day after a brief switch to 100% ACWD):
-> 50% IWMO (world momentum) / 50% IWQU (world quality)**, Irish UCITS, LSE USD lines,
-> benchmarked against ACWD (SPDR MSCI ACWI UCITS, IE00B44Z5B48). Backtest 2015-11 to
-> 2026-12: 11.87% CAGR against ACWD 10.94%; the edge over MSCI World (+0.45pp/yr,
-> bootstrap P(<=0) 34%, behind since 2020) is not proven. IBTA (short Treasuries) is
-> held as a cash sleeve a rebalance never trades, until the operator chooses to spend
-> most of it on the strategy. Defined in `configs/etf_smart_beta.toml`. Long-short and
+> (operator decision 2026-12-29, record 0031): equal thirds IWMO (world momentum) / IWQU
+> (world quality) / IWVL (world value)**, Irish UCITS, LSE USD lines, benchmarked against
+> ACWD (SPDR MSCI ACWI UCITS, IE00B44Z5B48). Backtest 2015-11 to 2026-12: 11.48% CAGR
+> against ACWD 10.94% and MSCI World 11.42%; the edge is not proven in these funds
+> (bootstrap P(<=0) 31% and 48%). There is no cash sleeve: the next proposal sells IBTA
+> into the strategy and keeps $30k in cash. Defined in `configs/etf_smart_beta.toml`. Long-short and
 > leverage are possible later adaptations, each a deliberate policy change with its own
 > evidence (long-short replaces rule 8, never bypasses it). The five critical order-path
 > defects of the 2026-12-27 audit are fixed: the `app.py:213` crash went with the old
@@ -172,7 +171,7 @@ Rules:
 5. **A bad price series halts the run; it is never dropped or filled.** `collect_prices`
    raises if a policy fund is missing from the panel (`MissingFundError`), if any fund
    moves more than 50% in a session (`RawPriceBasisError`), or if any fund's last print is
-   more than 7 days old (`StalePriceDataError`). With two funds there is no tolerance:
+   more than 7 days old (`StalePriceDataError`). With three funds there is no tolerance:
    a bad series is one the account holds. This replaces the factor-coverage and universe
    hygiene rules of 2026-09-12 (quality and volatility had returned NaN for thirteen years
    behind a `fillna(0.5)`; a fund decayed to $0.0003 reached the top 30); that machinery

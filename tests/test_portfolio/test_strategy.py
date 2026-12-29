@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pandas as pd
 import pytest
 
 import dataclasses
 
 from src.portfolio.ib_state import IBSnapshot, OpenOrder, Position
-from src.portfolio.policy import Fund
+from src.portfolio.policy import Fund, load_policy
 from src.portfolio.proposal import propose_trades
 from src.portfolio.strategy import check_drift, strategy_snapshot, target_weights
 from tests.test_portfolio.policy_factory import make_policy
@@ -89,9 +90,9 @@ def test_strategy_snapshot_removes_the_sleeve_its_orders_and_its_value():
 
 
 def test_proposal_never_trades_the_sleeve_and_keeps_the_withdrawal_in_cash():
-    """The live case: migrate US ETFs, keep IBTA, leave reserve + USD 20k withdrawal."""
+    """With a sleeve set: migrate US ETFs, keep IBTA, leave reserve + USD 20k withdrawal."""
     snap = _snap(nav=426_953, cash=136_159, SCHD=18_197, VTV=15_633, IBTA=109_960)
-    prices = __import__("pandas").DataFrame({"IWMO": [101.22], "IWQU": [87.10]})
+    prices = pd.DataFrame({"IWMO": [101.22], "IWQU": [87.10]})
     keep = dataclasses.replace(POLICY_WITH_SLEEVE, cash_reserve=30_000 + 20_000)
     proposal = propose_trades(strategy_snapshot(snap, POLICY_WITH_SLEEVE), target_weights(keep),
                               cash_budget=0.0, policy=keep, prices=prices, deploy_surplus=True)
@@ -99,3 +100,18 @@ def test_proposal_never_trades_the_sleeve_and_keeps_the_withdrawal_in_cash():
     assert "IBTA" not in traded
     assert {"SCHD", "VTV"} <= traded and {"IWMO", "IWQU"} <= traded
     assert proposal.cash_after >= 50_000 - 50   # reserve + withdrawal, to cost rounding
+
+
+def test_shipped_policy_sells_ibta_into_the_three_funds():
+    """The live case (record 0031): IBTA and US ETFs sold, reserve + withdrawal kept."""
+    policy = load_policy()
+    keep = dataclasses.replace(policy, cash_reserve=policy.cash_reserve + 20_000)
+    snap = _snap(nav=426_953, cash=283_163, SCHD=18_197, VTV=15_633, IBTA=109_960)
+    prices = pd.DataFrame({"IWMO": [101.22], "IWQU": [87.10], "IWVL": [60.0]})
+    proposal = propose_trades(strategy_snapshot(snap, policy), target_weights(keep),
+                              cash_budget=0.0, policy=keep, prices=prices, deploy_surplus=True)
+    sells = {t.ticker for t in proposal.trades if t.action == "SELL"}
+    buys = {t.ticker: t.delta_notional for t in proposal.trades if t.action == "BUY"}
+    assert sells == {"IBTA", "SCHD", "VTV"} and set(buys) == {"IWMO", "IWQU", "IWVL"}
+    assert max(buys.values()) - min(buys.values()) < 250   # equal thirds, to whole shares
+    assert 50_000 <= proposal.cash_after_at_limits < 50_250   # fully invested if every limit is hit

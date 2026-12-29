@@ -5,7 +5,7 @@
 | Type | Decision |
 | Area | strategy |
 | Date | 2026-12-27 |
-| Status | Active |
+| Status | SUPERSEDED by 0031 |
 | Note | Supersedes 0012 |
 
 ## What

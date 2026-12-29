@@ -86,8 +86,8 @@ reviewer owns one question and signs off or blocks.
 | [0010](0010-parked-code-deleted.md) | Decision | process | 2026-12-27 | Parked code deleted | Active |
 | [0011](0011-rejected-rotation-and-trend-gate.md) | Rejected | strategy | 2026-12-27 | Rejected rotation and trend gate | Active |
 | [0012](0012-strategy-100pct-acwd.md) | Decision | strategy | 2026-12-27 | Strategy 100pct acwd | SUPERSEDED by 0013 |
-| [0013](0013-strategy-50-iwmo-50-iwqu.md) | Decision | strategy | 2026-12-27 | Strategy 50 iwmo 50 iwqu | Active |
-| [0014](0014-ibta-cash-sleeve-and-reserve.md) | Decision | risk | 2026-12-27 | Ibta cash sleeve and reserve | Active |
+| [0013](0013-strategy-50-iwmo-50-iwqu.md) | Decision | strategy | 2026-12-27 | Strategy 50 iwmo 50 iwqu | SUPERSEDED by 0031 |
+| [0014](0014-ibta-cash-sleeve-and-reserve.md) | Decision | risk | 2026-12-27 | Ibta cash sleeve and reserve | SUPERSEDED by 0031 |
 | [0015](0015-panel-supervision.md) | Standing rule | process | 2026-12-27 | Panel supervision | Active |
 | [0016](0016-order-path-limit-orders-and-guards.md) | Decision | execution | 2026-12-27 | Order path limit orders and guards | Active |
 | [0017](0017-rewrite-in-place-multi-strategy.md) | Decision | architecture | 2026-12-27 | Rewrite in place multi strategy | Active |
@@ -102,8 +102,9 @@ reviewer owns one question and signs off or blocks.
 | [0026](0026-factor-rotation.md) | Idea | strategy | 2026-12-27 | Factor rotation | Open |
 | [0027](0027-backtest-harness-in-the-repo.md) | Decision | architecture | 2026-12-27 | Backtest harness in the repo | Active |
 | [0028](0028-factor-premium-out-of-sample.md) | Decision | strategy | 2026-12-29 | Factor premium out of sample: modest, largest before 2003 | Active |
-| [0029](0029-factor-shortlist-restated.md) | Decision | strategy | 2026-12-29 | Factor shortlist restated at the project cost | Active |
+| [0029](0029-factor-shortlist-restated.md) | Decision | strategy | 2026-12-29 | Factor shortlist restated at the project cost | SUPERSEDED by 0031 |
 | [0030](0030-refine-toward-recent-evidence.md) | Idea | strategy | 2026-12-29 | Refine the base toward recent evidence | Open |
+| [0031](0031-equal-thirds-momentum-quality-value.md) | Decision | strategy | 2026-12-29 | Equal thirds momentum, quality, value; IBTA invested | Active |
 
 ## Review log
 
@@ -117,3 +118,4 @@ reviewer owns one question and signs off or blocks.
 | 2026-12-29 | Live price path: never cache an unfinished session's bar (`fmp_prices.refresh_ticker`) | All four signed off | No blocking findings. Non-blocking, not changed in this commit: (1) funds not held are now limit-priced off the previous close, so a buy may rest unfilled after a rise of over 50bp (fail safe); (2) if the legacy refetch fails, a cached partial bar stays in the panel and the status still calls it current; (3) a pre-fix partial bar dated exactly the expected session counts as current until the next overlap check; (4) removing the cut on the rescale-refetch path fails no test; (5) pre-existing: an app.py message says loading halts for failed funds while cached data still loads. Live caches checked: they end 2026-12-24 and hold no partial bar. 193 non-slow tests pass; claims audit clean. |
 | 2026-12-29 | Live price path: refuse to load a panel ending after the last completed session | All four signed off | No blocking findings. Closes the earlier non-blocking gap (a failed self-heal refetch left a partial bar loadable): `price_data_status` now refuses it, and Refresh replaces it. A test now pins the cut on the rescale-refetch path. Fixed before commit, at review: the module and `price_data_status` docstrings, and the app warning ("out of date" for a too-new panel). Residual, not changed: a partial bar cached before 63f829a and dated exactly the expected session passes until the next overlap check; the live panel ends 2026-12-24 and holds none. 195 non-slow tests pass; claims audit clean. |
 | 2026-12-29 | Records 0028-0030 | BLOCKED twice; all four signed off on the third pass | First: (1) 0028 had a sign error: it said the funds trail the paper portfolios by about 1.4pp/yr, but IWMO beat its paper portfolio by 1.14pp; the mix gap is +0.29pp (s.e. 1.11), not distinguishable from zero; conclusion, table and next test rewritten from capture.py. (2) 0029 said ten UCITS funds: nine plus BIL. Second: "decaying" overstated 0028 (+2.74, +0.45, then +1.23pp): now "modest, largest before 2003", with every window quoted. The wrong 1.4pp figure had been given to the operator in chat and was corrected there. |
+| 2026-12-29 | Record 0031: equal thirds IWMO/IWQU/IWVL, IBTA invested, $30k reserve (config, tests, app caption, CLAUDE.md) | BLOCKED (investor, partner); PM and engineer signed off; all four signed off on the second pass | (1) 0031 gave the mix's worst fall as 33%, which is the funds since 2015-11 only: the 54% fall on paper portfolios since 1994 added. The 33% had been given to the operator in chat and was corrected there. (2) "Two funds" left in CLAUDE.md rule 5 and ADR-0001: now three. Not changed: the optional cash-sleeve code stays, unused by the shipped policy; removing it touches the order path and needs the operator's approval. |

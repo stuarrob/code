@@ -4,18 +4,16 @@
 # and the deterministic core consumes them. To change a value: edit it here,
 # restart the applet, and review the proposal.
 #
-# Strategy (operator decision 2026-12-27, restoring the 50/50 mix after a
-# same-day switch to 100% ACWD): 50% world momentum, 50% world quality, held
-# in Irish-domiciled accumulating UCITS ETFs (LSE, USD lines), benchmarked
-# against MSCI ACWI (ACWD). Backtest 2015-11 to 2026-12: 11.87% CAGR against
-# ACWD 10.94%; +0.45pp/yr over MSCI World with bootstrap P(<=0) 34%, and
-# behind World since 2020, so the edge is not proven. Evidence:
-# research/2026-12-27_panel/factor_test.py, factor_followup.py and
-# aqr_factor_select.py under ~/trade_data/SmartBeta/. Long-only, no leverage.
+# Strategy (operator decision 2026-12-29, record 0031): equal thirds of world
+# momentum, quality and value, held in Irish-domiciled accumulating UCITS ETFs
+# (LSE, USD lines), benchmarked against MSCI ACWI (ACWD). Backtest 2015-11 to
+# 2026-12: 11.48% CAGR against ACWD 10.94% and MSCI World 11.42%; bootstrap
+# P(active <= 0) 31% and 48%, so the edge is not proven in these funds.
+# Evidence and paths: docs/decisions/0031-*.md. Long-only, no leverage.
 
 [meta]
-name = "momentum-quality-ucits"
-version = 2
+name = "momentum-quality-value-ucits"
+version = 3
 
 # Target funds. Weights must sum to 1.0. `ticker` is the IB symbol,
 # `fmp_symbol` the FMP price series, `isin` the fund identifier to trade by.
@@ -24,14 +22,21 @@ ticker = "IWMO"
 name = "iShares Edge MSCI World Momentum Factor UCITS ETF (Acc)"
 isin = "IE00BP3QZ825"
 fmp_symbol = "IWMO.L"
-weight = 0.50
+weight = 0.333333
 
 [[holdings]]
 ticker = "IWQU"
 name = "iShares Edge MSCI World Quality Factor UCITS ETF (Acc)"
 isin = "IE00BP3QZ601"
 fmp_symbol = "IWQU.L"
-weight = 0.50
+weight = 0.333333
+
+[[holdings]]
+ticker = "IWVL"
+name = "iShares Edge MSCI World Value Factor UCITS ETF (Acc)"
+isin = "IE00BP3QZB59"
+fmp_symbol = "IWVL.L"
+weight = 0.333334
 
 # Mandate benchmark. Its trading days define the price-panel calendar.
 [benchmark]
@@ -40,22 +45,10 @@ name = "SPDR MSCI All Country World UCITS ETF (Acc)"
 isin = "IE00B44Z5B48"
 fmp_symbol = "ACWD.L"
 
-# Cash sleeve (operator decision 2026-12-27): a short Treasury fund that is
-# never sold by a rebalance and is outside the strategy book. Its value is not
-# drift and is not invested; the cash reserve below is held on top of it.
-# Temporary: the operator intends to spend most of it on the strategy once a
-# transfer out of the account is confirmed. Deleting this section makes the
-# next proposal sell IBTA into the holdings.
-[cash_sleeve]
-ticker = "IBTA"
-name = "iShares $ Treasury Bond 1-3yr UCITS ETF (Acc)"
-isin = "IE00BYXPSP02"
-fmp_symbol = "IBTA.L"
-
 [rebalance]
 # Rebalance when any fund's share of the strategy book is more than this far
 # from target (absolute, 0.05 = 5 percentage points). Tested 2026-12-27 on a
-# static 60/20/20 equity/bond/gold mix (rebalance_test.py), not on this pair:
+# static 60/20/20 equity/bond/gold mix (rebalance_test.py), not on this mix:
 # every rule tried was within noise and 5 points traded least.
 drift_threshold = 0.05
 

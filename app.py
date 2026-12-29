@@ -865,8 +865,9 @@ with tab_propose:
         )
         st.caption(
             f"NAV before: **${snap.nav:,.0f}** · "
-            f"Cash sleeve (untouched): **${_sleeve_value:,.0f}** · "
-            f"Cash budget: **${cash_budget:,.0f}** · "
+            + (f"Cash sleeve (untouched): **${_sleeve_value:,.0f}** · "
+               if policy.cash_sleeve is not None else "")
+            + f"Cash budget: **${cash_budget:,.0f}** · "
             f"Cash kept: **${effective_policy.cash_reserve:,.0f}** · "
             f"Investable NAV (target basket total): **${proposal.investable_nav:,.0f}**"
         )

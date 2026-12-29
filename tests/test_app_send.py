@@ -39,7 +39,8 @@ def _state(tmp_path):
                       positions=positions, open_orders=())
     policy = load_policy()
     weights = target_weights(policy)
-    prices = pd.DataFrame({"IWMO": [70.0], "IWQU": [80.0]}, index=[pd.Timestamp("2026-12-24")])
+    prices = pd.DataFrame({"IWMO": [70.0], "IWQU": [80.0], "IWVL": [60.0]},
+                          index=[pd.Timestamp("2026-12-24")])
     proposal = propose_trades(strategy_snapshot(snap, policy), weights, 0.0, policy,
                               prices=prices)
     dry = execute_proposal(proposal, policy, snap, dry_run=True, audit_dir=tmp_path)

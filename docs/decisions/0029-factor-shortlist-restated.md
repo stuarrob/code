@@ -5,7 +5,7 @@
 | Type | Decision |
 | Area | strategy |
 | Date | 2026-12-29 |
-| Status | Active |
+| Status | SUPERSEDED by 0031 |
 | Note | Stage 1 report (0023); 0013 stands |
 
 ## What

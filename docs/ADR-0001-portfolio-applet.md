@@ -9,7 +9,7 @@ ideas.
 **Updated:** 2026-12-27 — the FX and leveraged code was deleted (last held in `618f941`; see
 `docs/PARKED_IDEAS.md`). The factor scoring, optimiser, rebalancer, risk manager, backtest
 engine and fundamentals were then deleted too (last held in `ca9e932`): the strategy is now
-fixed weights in two UCITS funds (`configs/etf_smart_beta.toml`), and Step 3 shows the target
+fixed weights in UCITS funds (three since 2026-12-29, record 0031; `configs/etf_smart_beta.toml`), and Step 3 shows the target
 and the drift check instead of scoring and optimising. The decision recorded here — a
 deterministic core decides, the LLM narrates, a guarded send — is unchanged; references
 below to factors, the optimiser and the risk manager are historical.

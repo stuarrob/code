@@ -5,7 +5,7 @@
 | Type | Decision |
 | Area | risk |
 | Date | 2026-12-27 |
-| Status | Active |
+| Status | SUPERSEDED by 0031 |
 
 ## What
 
