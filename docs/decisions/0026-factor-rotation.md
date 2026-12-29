@@ -6,7 +6,7 @@
 | Area | strategy |
 | Date | 2026-12-27 |
 | Status | Open |
-| Note | Re-opens for testing what 0011 rejected in one form (C1) |
+| Note | Re-opens for testing what 0011 rejected in one form (C1); nine weighting rules tested in 0032, none adopted |
 
 ## What
 

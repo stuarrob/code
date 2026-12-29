@@ -6,7 +6,7 @@
 | Area | strategy |
 | Date | 2026-12-29 |
 | Status | Open |
-| Note | A form of 0026 (factor rotation); starting point is now 0031; one 3-year tilt tested there, not adopted |
+| Note | A form of 0026 (factor rotation); starting point is now 0031; one 3-year tilt tested there, nine weighting rules in 0032, none adopted |
 
 ## What
 
