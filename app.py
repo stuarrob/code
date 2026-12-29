@@ -550,7 +550,7 @@ with tab_collect:
     if price_status.is_current:
         st.success(f"Prices current: {price_status.reason}.")
     else:
-        st.warning(f"Prices out of date: {price_status.reason}. Refresh before loading.")
+        st.warning(f"Prices not loadable: {price_status.reason}. Refresh before loading.")
     for note in st.session_state.get("refresh_notes") or []:
         st.info(note)
 

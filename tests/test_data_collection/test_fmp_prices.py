@@ -100,6 +100,24 @@ def test_a_cached_unfinished_session_is_refetched(tmp_path):
     assert pd.read_parquet(tmp_path / "ACWD.L.parquet").index.max() == FRIDAY
 
 
+def test_a_rescale_refetch_is_cut_at_the_last_close_too(tmp_path):
+    fp._write_atomic(_frame(FRIDAY - pd.Timedelta(days=3), 40), tmp_path / "SCHD.parquet")
+    served = _frame(MONDAY, 42)
+    served["adj_close"] *= 0.99                                 # a distribution rescaled history
+    result = fp.refresh_ticker("SCHD", "k", tmp_path, FRIDAY, fetch=lambda t, k, s: served.loc[s:])
+    assert result.action == fp.ACTION_REFETCHED
+    assert pd.read_parquet(tmp_path / "SCHD.parquet").index.max() == FRIDAY
+
+
+def test_a_panel_holding_an_unfinished_session_is_not_loadable(tmp_path):
+    """If the self-heal refetch fails, the panel still holds the partial bar: refuse it."""
+    panel = _frame(MONDAY, 30).rename(columns={"adj_close": "ACWD.L"})[["ACWD.L"]]
+    fp._write_atomic(panel, tmp_path / fp.PANEL_FILENAME)
+    (tmp_path / fp.STATE_FILENAME).write_text(json.dumps({"symbols": ["ACWD.L"]}))
+    status = fp.price_data_status(["ACWD.L"], tmp_path, now=MONDAY_INTRADAY)
+    assert not status.is_current and "unfinished session" in status.reason
+
+
 def test_refresh_during_the_session_builds_a_panel_of_closes_only(tmp_path):
     cache, processed = tmp_path / "cache", tmp_path / "processed"
     data = {"ACWD.L": _frame(MONDAY, 60, 300.0), "IWMO.L": _frame(MONDAY, 60, 100.0)}

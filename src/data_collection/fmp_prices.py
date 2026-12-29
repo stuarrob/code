@@ -23,7 +23,9 @@ Freshness
 The panel is current when it holds every fund asked for and its last bar
 reaches the most recent weekday whose end-of-day bar should be published, or
 when a refresh has already asked FMP since that point (so an exchange holiday
-cannot force refreshes forever). Exchange holidays are not modelled.
+cannot force refreshes forever). A panel whose last bar is after that session
+is not current: the bar is an unfinished session's price, not a close, and is
+never cached. Exchange holidays are not modelled.
 """
 
 from __future__ import annotations
@@ -508,8 +510,9 @@ def price_data_status(
     Returns:
         :class:`PriceDataStatus`. Not current when there is no panel, when the
         panel was not built by an FMP refresh, when it lacks a needed symbol,
-        or when the last bar is behind the last completed session and FMP has
-        not been asked since that session's bar was due.
+        when the last bar is after the last completed session (an unfinished
+        session's price), or when the last bar is behind the last completed
+        session and FMP has not been asked since that session's bar was due.
     """
     now_et = now.astimezone(ET) if now is not None else datetime.now(ET)
     expected = expected_last_session(now_et)
@@ -535,7 +538,12 @@ def price_data_status(
     if missing:
         return PriceDataStatus(
             False, f"the panel has no series for {', '.join(missing)}", **common)
-    if panel_end >= expected:
+    if panel_end > expected:
+        return PriceDataStatus(
+            False, f"the panel ends {panel_end.date()}, after the last completed session "
+                   f"{expected.date()}: that bar is an unfinished session's price, not a "
+                   f"close. Refresh to replace it", **common)
+    if panel_end == expected:
         return PriceDataStatus(
             True, f"prices run to {panel_end.date()}, the last completed session", **common)
     if refreshed_at is not None and refreshed_at >= _publication_time(expected):
